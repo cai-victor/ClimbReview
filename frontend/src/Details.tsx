@@ -22,10 +22,17 @@ export function OutcomeField({ value, onChange, testid = "outcome" }: { value: s
   );
 }
 
+/** True when the problem name already says the grade as a word ("Yellow V4" and "V4"), so it is not repeated. */
+export function gradeInName(grade: string | undefined, name: string | undefined): boolean {
+  const g = grade?.trim();
+  if (!g || !name) return false;
+  return new RegExp(`(^|\\W)${g.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}($|\\W)`, "i").test(name);
+}
+
 /** One line under the title: what is known about this attempt, and a way to change it. */
 export function DetailsLine({ attempt, onEdit }: { attempt: Attempt; onEdit: () => void }) {
   const problem = attempt.problem_label || attempt.route_name;
-  const parts = [problem, attempt.grade, attempt.outcome, attempt.climber_label && `Climber: ${attempt.climber_label}`].filter(Boolean);
+  const parts = [problem, gradeInName(attempt.grade, problem) ? "" : attempt.grade, attempt.outcome, attempt.climber_label && `Climber: ${attempt.climber_label}`].filter(Boolean);
   return (
     <div className="details-line">
       {parts.length > 0 && <span data-testid="details-summary">{parts.join(" · ")}</span>}

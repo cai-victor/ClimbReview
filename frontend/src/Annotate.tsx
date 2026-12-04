@@ -103,10 +103,8 @@ export function Annotate({ attemptId }: { attemptId: string }) {
 
   return (
     <div className="page">
-      <div className="page-head">
-        <a href={`#/attempt/${attemptId}`}>← Back</a>
-        <h1>Reference labeling: {attempt.title}</h1>
-      </div>
+      <a className="back" href={`#/attempt/${attemptId}`}>← Back to the review</a>
+      <div className="page-head"><h1>Reference labeling <span className="muted small-text">{attempt.title}</span></h1></div>
       <p className="blind-note" role="note">
         Blind mode: no skeletons, detected events, explanations, or forecasts are shown or loaded here. Your labels are user-authored reference data, kept separate for each rater.
         Open this page before looking at the analysis results.

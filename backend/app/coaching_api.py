@@ -46,6 +46,11 @@ def _candidate_id(map_id: str, candidate: dict[str, Any]) -> str:
     return "beta-" + hashlib.sha256(f"{map_id}|{signature}".encode()).hexdigest()[:12]
 
 
+def _problem(row: Any) -> str:
+    """The problem name: the newer field, else the older route name (attempts saved before the details dialog)."""
+    return _norm(row["problem_label"] or row["route_name"] or "")
+
+
 def _norm(text: str) -> str:
     return " ".join(text.lower().split())
 
@@ -320,12 +325,12 @@ def register_coaching(app: FastAPI, get_settings) -> None:
             target = db.row(connection.execute("SELECT * FROM attempts WHERE id=?", (require_id(attempt_id),)).fetchone())
             if target is None:
                 raise HTTPException(404, "Attempt not found.")
-            problem, climber = _norm(target["problem_label"]), _norm(target["climber_label"])
+            problem, climber = _problem(target), _norm(target["climber_label"])
             base = {"meaning": "Outcome is what you entered. Other rows are tracking proxies, shown only when both feet were analyzable for most of the attempt. They do not show that one attempt was better."}
             if not problem or not climber:
                 return {**base, "status": "needs_labels", "attempts": []}
             rows = [dict(r) for r in connection.execute("SELECT * FROM attempts WHERE status='ready' ORDER BY created_at")]
-            matched = [r for r in rows if _norm(r["problem_label"]) == problem and _norm(r["climber_label"]) == climber]
+            matched = [r for r in rows if _problem(r) == problem and _norm(r["climber_label"]) == climber]
             attempts = []
             for row in matched:
                 job = db.row(connection.execute("SELECT * FROM jobs WHERE attempt_id=? AND kind='analysis' AND status='complete' ORDER BY created_at DESC LIMIT 1", (row["id"],)).fetchone())

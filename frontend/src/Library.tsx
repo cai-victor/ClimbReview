@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, Attempt, clock, percent } from "./api";
+import { gradeInName } from "./Details";
 
 const ACCEPT = "video/mp4,video/quicktime,image/jpeg,image/png,.mp4,.mov,.jpg,.jpeg,.png";
 const LAST = "climbreview.lastAttempt";
@@ -34,7 +35,7 @@ function Meta({ attempt }: { attempt: Attempt }) {
       {state.text !== "Ready to review" && <span className={`chip ${state.tone}`} data-testid="attempt-status">{state.text}</span>}
       {older && <span className="chip outline" title="Analyzed before foot tracking was added. Reanalyze from the attempt to add it.">Hands only</span>}
       <span className="num">{[dateText(attempt.created_at), attempt.duration_ms && attempt.kind !== "photo" ? clock(attempt.duration_ms).slice(0, 5) : "",
-        label ? `${label}${attempt.grade ? ` (${attempt.grade})` : ""}` : "", attempt.outcome].filter(Boolean).join(" · ")}</span>
+        label ? `${label}${attempt.grade && !gradeInName(attempt.grade, label) ? ` (${attempt.grade})` : ""}` : "", attempt.outcome].filter(Boolean).join(" · ")}</span>
     </span>
   );
 }

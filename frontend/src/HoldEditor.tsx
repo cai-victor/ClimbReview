@@ -210,7 +210,8 @@ export function HoldEditor({ attemptId }: { attemptId: string }) {
       const before = Object.fromEntries(step.fields.split(",").map((field) => [field, step.before[field as keyof HoldBody]]));
       if (now) await exec(() => holdApi.editHold(map.id, id, { ...toBody(now), ...before }));
     }
-    if (latest.current) setActive(latest.current);
+    // Like a save, an undo redraws only when nothing else is waiting: a delete made meanwhile must stay deleted on screen.
+    if (latest.current && waiting.current <= 1) setActive(latest.current);
   };
   const undo = () => enqueue(undoNow);
   undoRef.current = () => void undo();

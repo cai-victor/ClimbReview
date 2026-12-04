@@ -297,3 +297,15 @@ def test_a_scale_line_is_checked_against_the_tracked_torso():
     right = beta.scale_check({**line, "cm": 30.0}, 720, 1280, 111.0)              # 2 px per cm: a 55 cm torso
     assert right["plausible"] is True and right["message"] is None
     assert beta.scale_check(line, 720, 1280, None) is None and beta.scale_check(None, 720, 1280, 111.0) is None
+
+
+def test_compare_matches_a_problem_named_in_the_older_route_field(env, tmp_path):
+    """Attempts named before the details dialog keep the problem in route_name only; Compare must still see it."""
+    _, client, _ = env
+    first = photo_attempt(env, tmp_path, "first.png")
+    second = photo_attempt(env, tmp_path, "second.png")
+    assert client.patch(f"/api/attempts/{first['id']}", json={"route_name": "Yellow V4", "climber_label": "A"}).status_code == 200
+    assert client.patch(f"/api/attempts/{second['id']}", json={"problem_label": "yellow  v4", "climber_label": "a"}).status_code == 200
+    result = client.get(f"/api/attempts/{first['id']}/comparison").json()
+    assert result["status"] != "needs_labels"
+    assert {a["id"] for a in result["attempts"]} == {first["id"], second["id"]}

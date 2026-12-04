@@ -221,7 +221,7 @@ export function BetaPanel({ attempt, runId, reloadKey, onFeedback }: { attempt: 
 }
 
 export function ComparePanel({ attempt, onSaved }: { attempt: Attempt; onSaved: () => void }) {
-  const [form, setForm] = useState({ problem_label: attempt.problem_label ?? "", climber_label: attempt.climber_label ?? "", outcome: attempt.outcome ?? "" });
+  const [form, setForm] = useState({ problem_label: attempt.problem_label || attempt.route_name || "", climber_label: attempt.climber_label ?? "", outcome: attempt.outcome ?? "" });
   const [data, setData] = useState<ComparisonResult | null>(null);
   const [status, setStatus] = useState("");
   const load = useCallback(() => performanceApi.comparison(attempt.id).then(setData).catch((e) => setStatus(e.message)), [attempt.id]);
@@ -229,7 +229,8 @@ export function ComparePanel({ attempt, onSaved }: { attempt: Attempt; onSaved: 
   const [busy, setBusy] = useState(false);
   const save = async () => {
     setBusy(true);
-    try { await api.patchAttempt(attempt.id, form); setStatus("Saved."); await load(); onSaved(); }
+    // One problem name for the list and for Compare, as in the details dialog (D118).
+    try { await api.patchAttempt(attempt.id, { ...form, route_name: form.problem_label }); setStatus("Saved."); await load(); onSaved(); }
     catch (e) { setStatus(`Not saved: ${(e as Error).message}`); }
     finally { setBusy(false); }
   };

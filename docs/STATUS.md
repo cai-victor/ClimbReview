@@ -1,12 +1,27 @@
 # ClimbReview status
 
-Last updated 2026-11-25 after packaging ClimbReview as a Mac app. Start with `docs/WALL_GEOMETRY_REPORT.md`, `docs/AUTOMATION_REPORT.md`, `docs/ROUTE_TOOLS_REPORT.md` and `docs/PERFORMANCE_REPORT.md` for the latest work, `docs/FOOTWORK_REPORT.md` for foot tracking, and `docs/MORNING_REPORT.md` for the earlier overnight run.
+Last updated 2026-12-04 after a final walkthrough of the app. Start with `docs/WALL_GEOMETRY_REPORT.md`, `docs/AUTOMATION_REPORT.md`, `docs/ROUTE_TOOLS_REPORT.md` and `docs/PERFORMANCE_REPORT.md` for the latest work, `docs/FOOTWORK_REPORT.md` for foot tracking, and `docs/MORNING_REPORT.md` for the earlier overnight run.
 
 ## Bottom line
 
 The local app, analysis pipeline, two detectors, review flow, exports, evaluation tooling, blind reference labeling, and manual reference-frame hold marking are implemented and tested. An experimental wrist-motion forecast and a camera-compensation study also exist, separately from the default analysis. **The provisional feasibility gate is not met** on the user's phone clips, because of camera motion on earlier handheld recordings and hidden wrists even on the new tripod clips. No independent human labels or user study exist, so **event accuracy is unknown**.
 
-## Mac app (latest, 2026-11-25)
+## Final walkthrough (latest, 2026-12-04)
+
+Every page of the live app was opened on the user's real attempts (library, review and all five tabs, hold editor, planner, labeling page) at desktop and phone widths, after backing up the database to `data/backups/climbreview-20261204-1247-before-final-walkthrough.sqlite`. Nothing in the live data was changed. Judgments about what the video shows are mine from frames (AI-assisted), not human labels.
+
+**Fixed:**
+- **The hold editor could show a deleted hold again.** Deleting a hold while an undo was still saving made the undo, on finishing, redraw the map from before the delete, so the hold came back on screen although the server had deleted it. The undo now redraws only when no other save is waiting, like every other save. This was what made `holds.spec.ts` fail about one run in three (2 of 6, then 0 of 16 after the fix).
+- **Compare ignored problem names saved before the details dialog.** Those are stored as `route_name` only. The Compare form showed the problem name empty and matching skipped them. Compare now uses `problem_label`, else `route_name`, and saving from Compare writes both (D120). Test: `test_compare_matches_a_problem_named_in_the_older_route_field`, which fails on the old code.
+- **The grade was repeated** ("Yellow V4 · V4") under the title and on the library card when the problem name already contains it.
+- **Evidence summary wording.** "Time analyzable for low movement 0.3%" next to "staying put for 28 s" looked contradictory. The rows now say they measure whole-body stillness with both hands, feet and hips in view, and a note says the stops under "Your climb" follow the hips alone.
+- The labeling page's header now matches the other pages.
+
+**Checked and correct:** on IMG_7547 a left-foot movement of 2.6 torso lengths during a 7 s stop looked like tracking noise; frames show the climber hanging from the yellow hold with both feet off, swinging to find footholds, so the number is real.
+
+**Verification:** `pytest` 341 passed. Playwright 12 passed; `holds.spec.ts` 16 of 16 when repeated. The Mac app and `dist/ClimbReview-macOS.dmg` were rebuilt with these fixes; the build's self-test passed and the app served the new pages.
+
+## Mac app (2026-11-25)
 
 `bash desktop/build_macos.sh` builds `dist/ClimbReview.app` and a `.dmg` with PyInstaller 6.22.3 and pywebview 6.2.1 (`desktop/requirements-desktop.txt`). The app opens in its own window and starts the same API (in a thread) and the same single worker (the app run with `--worker`). Data goes to `~/Library/Application Support/ClimbReview` (D119). macOS only for now, by the user's choice. Built on macOS 15.7.4 (Apple Silicon); the newest minimum OS inside the bundle is 14.0.
 

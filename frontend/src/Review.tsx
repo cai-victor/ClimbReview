@@ -406,14 +406,14 @@ export function Review({ attempt, run, onReanalyze, onAttemptChanged }: { attemp
               <h2>Summary</h2>
               <table className="facts"><tbody>
                 <tr><th>Attempt duration</th><td>{clock(summary.attempt_duration_ms)}</td></tr>
-                <tr><th>Time analyzable for low movement</th><td>{percent(summary.eligible.low_movement.fraction)}</td></tr>
+                <tr><th>Time analyzable for whole-body stillness (both hands, feet and hips in view)</th><td>{percent(summary.eligible.low_movement.fraction)}</td></tr>
                 <tr><th>Time analyzable for left / right wrist</th><td>{percent(summary.eligible.wrist_motion_left.fraction)} / {percent(summary.eligible.wrist_motion_right.fraction)}</td></tr>
                 {footAvailable && <tr><th>Time analyzable for left / right foot</th><td>{percent(summary.eligible.foot_motion_left.fraction)} / {percent(summary.eligible.foot_motion_right.fraction)}</td></tr>}
-                <tr><th>Low movement, of analyzable time</th><td>{percent(summary.low_movement_fraction_of_eligible)}</td></tr>
+                <tr><th>Whole-body stillness, of that time</th><td>{percent(summary.low_movement_fraction_of_eligible)}</td></tr>
                 <tr><th>Left / right wrist episodes</th><td>{countOf(summary.wrist_episode_counts.left)} / {countOf(summary.wrist_episode_counts.right)}</td></tr>
                 {footAvailable && <tr><th>Left / right foot episodes</th><td>{countOf(summary.foot_episode_counts!.left)} / {countOf(summary.foot_episode_counts!.right)}</td></tr>}
               </tbody></table>
-              <p className="muted small-text">These describe what was visible. They are not a technique score, and fewer pauses or movements do not mean better climbing.</p>
+              <p className="muted small-text">These describe what was visible. They are not a technique score, and fewer pauses or movements do not mean better climbing. The stops under "Your climb" follow the hips alone, so they are counted even when a hand or foot is hidden.</p>
               {priority.length > 0 && (<>
                 <h3>Suggested order to rewatch</h3>
                 <p className="muted small-text">{summary.review_priority.meaning}</p>

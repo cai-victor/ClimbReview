@@ -29,7 +29,7 @@ test("import, analyze, review, annotate, refresh, export, delete", async ({ page
 
   await expect(page.getByTestId("review-video")).toBeVisible();
   const events = await page.getByTestId("timeline-event").count();
-  await expect(page.getByText("Low movement, of analyzable time")).toBeVisible();
+  await expect(page.getByText("Whole-body stillness, of that time")).toBeVisible();
 
   // Video really decodes and seeks.
   const duration = await page.getByTestId("review-video").evaluate(async (node) => {
