@@ -57,9 +57,14 @@ export function BetaFigure({ map, candidate, position, width, height }: { map: H
       <line x1={a[0]} y1={a[1]} x2={b[0]} y2={b[1]} stroke={color} strokeWidth={stroke * 1.8} strokeLinecap="round" strokeDasharray={dashed ? `${stroke * 2.5} ${stroke * 3}` : undefined} /></g> : null;
   };
   const head = at("head");
+  // The replay plays on the wall picture with the climber removed, the one made when the holds were marked; the video frame is the fallback.
+  const [wallFailed, setWallFailed] = useState(false);
+  useEffect(() => setWallFailed(false), [map.wall_url]);
+  const clean = Boolean(map.wall_url) && !wallFailed;
   return (
     <div className="beta-stage" style={{ aspectRatio: `${width} / ${height}` }} data-testid="beta-figure" data-position={position} data-figure={pose ? "1" : "0"}>
-      <img src={map.frame_url} alt={`Reference frame at ${clock(map.reference_frame_ms)} with marked holds`} />
+      <img src={clean ? map.wall_url : map.frame_url} onError={() => setWallFailed(true)} data-testid="beta-wall" data-clean={clean ? "1" : "0"}
+        alt={clean ? "Wall picture with the climber removed, with marked holds" : `Reference frame at ${clock(map.reference_frame_ms)} with marked holds`} />
       <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label={candidate ? `Sketch of the climber ${position === 0 ? "at the start" : `after move ${position}`}` : "Marked holds"}>
         <defs><marker id="move-head" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="4.5" markerHeight="4.5" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#ffe14a" /></marker></defs>
         {candidate?.steps.map((step, index) => {

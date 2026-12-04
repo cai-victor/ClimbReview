@@ -41,7 +41,7 @@ test("upload, automatic analysis, simple view, and two-click route setup", async
   await expect(page.getByTestId("glance")).toContainText("hand moves tracked");
   await page.getByTestId("tab-route").click();
 
-  // Route setup: one click on a hold, one on the start, then save.
+  // Route setup: a box around the climb, a box around one hold, a click on the start, then save.
   await page.getByTestId("route-setup-open").click();
   const svg = page.getByTestId("route-setup-svg");
   await expect(svg).toBeVisible({ timeout: 60_000 });
@@ -54,9 +54,21 @@ test("upload, automatic analysis, simple view, and two-click route setup", async
     }, [x, y]);
     await page.mouse.click(point.x, point.y);
   };
-  await clickAt(0.02, 0.5);                                   // bare wall is refused
-  await expect(page.getByTestId("route-setup").getByRole("alert")).toContainText("looks like wall");
-  await clickAt(0.444, 0.649);                                // a saturated blue hold of this route
+  const dragBox = async (x0: number, y0: number, x1: number, y1: number) => {
+    const at = (x: number, y: number) => svg.evaluate((node, [px, py]) => {
+      const s = node as SVGSVGElement;
+      const p = new DOMPoint(px * s.viewBox.baseVal.width, py * s.viewBox.baseVal.height).matrixTransform(s.getScreenCTM()!);
+      return { x: p.x, y: p.y };
+    }, [x, y]);
+    const a = await at(x0, y0), b = await at(x1, y1);
+    await page.mouse.move(a.x, a.y); await page.mouse.down(); await page.mouse.move((a.x + b.x) / 2, (a.y + b.y) / 2); await page.mouse.move(b.x, b.y); await page.mouse.up();
+  };
+  await clickAt(0.5, 0.5);                                    // a click is not a box around the climb
+  await expect(page.getByTestId("route-setup").getByRole("alert")).toContainText("Drag a box around your whole climb");
+  await dragBox(0.03, 0.03, 0.97, 0.97);
+  await expect(page.getByTestId("route-region")).toHaveCount(1);
+  await expect(page.getByTestId("route-step")).toContainText("Step 2 of 3");
+  await dragBox(0.414, 0.632, 0.474, 0.666);                  // a box around a saturated blue hold of this route
   await expect(page.getByTestId("proposed-hold").first()).toBeVisible({ timeout: 30_000 });
   const proposed = await page.getByTestId("proposed-hold").count();
   console.log(`proposed holds ${proposed}`);
@@ -64,16 +76,32 @@ test("upload, automatic analysis, simple view, and two-click route setup", async
   await expect(page.locator('[data-testid="proposed-hold"][data-role="finish"]')).toHaveCount(1);
   await expect(page.locator('[data-testid="proposed-hold"][data-role="start"]')).toHaveCount(0);   // start is never guessed
   await expect(page.getByTestId("route-save")).toBeDisabled();
-  await expect(page.getByTestId("route-step")).toContainText("Step 2 of 2");
+  await expect(page.getByTestId("route-step")).toContainText("Step 3 of 3");
   expect((await (await request.get(`/api/attempts/${attemptId}/hold-maps`)).json())).toHaveLength(0);   // nothing saved yet
-  await page.getByTestId("proposed-hold").first().click();    // lowest proposed hold as the start
+  await page.locator('[data-testid="proposed-hold"][data-role=""]').first().click({ timeout: 10_000 });    // any plain route hold as the start
   await expect(page.locator('[data-testid="proposed-hold"][data-role="start"]')).toHaveCount(1);
+  // A hold the color match missed can be added by clicking bare wall; it is saved with the rest.
+  const bare = await svg.evaluate((node) => {
+    const s = node as SVGSVGElement, w = s.viewBox.baseVal.width, h = s.viewBox.baseVal.height;
+    const centers = [...s.querySelectorAll("circle")].map((c) => [Number(c.getAttribute("cx")) / w, Number(c.getAttribute("cy")) / h]);
+    const spots = [[0.1, 0.1], [0.9, 0.1], [0.1, 0.5], [0.9, 0.5], [0.1, 0.9], [0.9, 0.9], [0.5, 0.1]];
+    return spots.find(([x, y]) => centers.every(([cx, cy]) => Math.hypot(cx - x, cy - y) > 0.12))!;
+  });
+  await clickAt(bare[0], bare[1]);
+  await expect(page.locator('[data-testid="proposed-hold"][data-added="true"]')).toHaveCount(1);
+  await expect(page.getByTestId("proposed-hold")).toHaveCount(proposed + 1);
   await page.getByTestId("route-save").click();
 
   // The saved route appears on the wall, is checked against the video, and feeds the route panels.
   await expect(page.getByTestId("beta-figure")).toBeVisible({ timeout: 60_000 });
+  // The replay plays on the wall picture with the climber removed, not on the video frame.
+  const wall = page.getByTestId("beta-wall").first();
+  await expect(wall).toHaveAttribute("data-clean", "1");
+  await expect(wall).toHaveAttribute("src", /\/api\/hold-maps\/[0-9a-f]+\/wall-image$/);
+  await expect.poll(() => wall.evaluate((img) => (img as HTMLImageElement).naturalWidth), { timeout: 30_000 }).toBeGreaterThan(0);
   const maps = await (await request.get(`/api/attempts/${attemptId}/hold-maps`)).json();
   expect(maps).toHaveLength(1);
+  expect(maps[0].holds).toHaveLength(proposed + 1);
   expect(maps[0].holds.filter((h: { role: string }) => h.role === "start")).toHaveLength(1);
   expect(maps[0].holds.filter((h: { role: string }) => h.role === "finish")).toHaveLength(1);
   await expect(page.getByTestId("observed-route")).toBeVisible({ timeout: 60_000 });

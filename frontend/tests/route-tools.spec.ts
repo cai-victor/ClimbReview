@@ -42,15 +42,29 @@ test("photo: suggest holds by color, confirm, set scale, and plan with height an
     await page.mouse.click(point.x, point.y);
   };
 
-  // Tapping bare wall is refused.
+  const screen = async (x: number, y: number) => svg.evaluate((node, [px, py]) => {
+    const p = new DOMPoint(px, py).matrixTransform((node as SVGSVGElement).getScreenCTM()!);
+    return { x: p.x, y: p.y };
+  }, [x, y]);
+  const dragBox = async (x0: number, y0: number, x1: number, y1: number) => {
+    const a = await screen(x0, y0), b = await screen(x1, y1);
+    await page.mouse.move(a.x, a.y); await page.mouse.down();
+    await page.mouse.move((a.x + b.x) / 2, (a.y + b.y) / 2); await page.mouse.move(b.x, b.y);
+    await page.mouse.up();
+  };
+
+  // Finding by color is two drags: a box around the climb, then a box around one of its holds.
   await page.getByTestId("mode-suggest").click();
-  await clickAt(40, 40);
-  await expect(page.getByRole("alert")).toContainText("looks like wall");
-  // Tapping a blue hold suggests the four blue ones, and adds nothing until confirmed.
-  await clickAt(SPOTS[0][0], SPOTS[0][1]);
-  await expect(page.getByTestId("hold-suggestion")).toHaveCount(4);
-  await expect(page.getByTestId("hold-circle")).toHaveCount(0);
-  await expect(page.getByTestId("suggest-note")).toContainText("not confirmed holds");
+  await expect(svg).toHaveAttribute("data-step", "region");
+  await clickAt(40, 40);                                                     // a click is not a box
+  await expect(page.getByTestId("suggest-note")).toContainText("Drag a box around the whole climb");
+  await dragBox(120, 230, 340, 980);                                         // the four blue holds, not the red one at (400, 600)
+  await expect(page.getByTestId("climb-region")).toHaveCount(1);
+  await expect(svg).toHaveAttribute("data-step", "hold");
+  await dragBox(SPOTS[0][0] - 22, SPOTS[0][1] - 22, SPOTS[0][0] + 22, SPOTS[0][1] + 22);
+  await expect(page.getByTestId("hold-suggestion")).toHaveCount(4);          // the boxed hold and the three like it
+  await expect(page.getByTestId("hold-circle")).toHaveCount(0);              // nothing is added until confirmed
+  await expect(page.getByTestId("suggest-note")).toContainText("The hold you boxed and 3 more like it");
   // Looking for a color is one click. The next click adds a hold by hand and the outlines stay, and Ctrl+Z takes the hold back.
   await expect(page.getByTestId("mode-add")).toHaveAttribute("aria-pressed", "true");
   await clickAt(40, 40);
@@ -65,6 +79,12 @@ test("photo: suggest holds by color, confirm, set scale, and plan with height an
   await expect(page.getByTestId("hold-circle")).toHaveCount(4);
   await expect(page.getByTestId("hold-suggestion")).toHaveCount(0);
   await expect(page.getByTestId("undo-hold")).toHaveText("Undo adding 3 holds");      // a batch is one undo
+  // The climb's region is remembered, so the next color is one drag; nothing new is found on holds already marked.
+  await page.getByTestId("suggest-again").click();
+  await expect(svg).toHaveAttribute("data-step", "hold");
+  await dragBox(SPOTS[1][0] - 22, SPOTS[1][1] - 22, SPOTS[1][0] + 22, SPOTS[1][1] + 22);
+  await expect(page.getByTestId("suggest-note")).toContainText("Nothing new was found");
+  await expect(page.getByTestId("hold-suggestion")).toHaveCount(0);
 
   // A foothold added by hand, and roles set in the editor.
   await page.getByTestId("mode-add").click();

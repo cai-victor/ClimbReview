@@ -6,7 +6,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Literal
+import shutil
+from typing import Annotated, Any, Literal
 
 import cv2
 import numpy as np
@@ -29,6 +30,17 @@ class SuggestRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     x: float = Field(ge=0, le=1)
     y: float = Field(ge=0, le=1)
+    tolerance: Literal["strict", "normal", "loose"] = "normal"
+
+
+Fraction = Annotated[float, Field(ge=0, le=1)]
+
+
+class BoxSuggestRequest(BaseModel):
+    """Two dragged boxes, (x0, y0, x1, y1) as fractions of the picture: the climb's region, then one of its holds."""
+    model_config = ConfigDict(extra="forbid")
+    route: tuple[Fraction, Fraction, Fraction, Fraction]
+    hold: tuple[Fraction, Fraction, Fraction, Fraction]
     tolerance: Literal["strict", "normal", "loose"] = "normal"
 
 
@@ -112,7 +124,11 @@ def register_route_tools(app: FastAPI, get_settings) -> None:
         with db.session(settings.database) as connection:
             run = db.row(connection.execute(
                 "SELECT id FROM jobs WHERE attempt_id=? AND kind='analysis' AND status='complete' ORDER BY created_at DESC LIMIT 1", (attempt["id"],)).fetchone())
-        path = wall_paths(settings, row, attempt, run)[0]
+        path, info_path = wall_paths(settings, row, attempt, run)
+        setup = None if run is None else settings.attempt_dir(attempt["id"]) / "frames" / f"wallref_{row['reference_frame_ms']}_{run['id'][:12]}.png"
+        if setup is not None and not path.exists() and setup.exists() and setup.with_suffix(".json").exists():
+            shutil.copyfile(setup, path)     # the route setup already combined this wall for the same frame and analysis
+            shutil.copyfile(setup.with_suffix(".json"), info_path)
         image, info = build_wall_image(settings, attempt, row["reference_frame_ms"], path, run["id"] if run else None)
         return image, info
 
@@ -139,6 +155,17 @@ def register_route_tools(app: FastAPI, get_settings) -> None:
         image, info = wall_image(settings, row, attempt)
         try:
             return {**hold_suggest.suggest(image, body.x, body.y, body.tolerance, holds), "image": {k: v for k, v in info.items() if k != "registered"}}
+        except hold_suggest.SuggestionError as error:
+            raise HTTPException(422, str(error)) from error
+
+    @router.post("/api/hold-maps/{map_id}/suggestions-in-box")
+    def suggestions_in_box(map_id: str, body: BoxSuggestRequest, settings: Settings = Depends(get_settings)) -> dict[str, Any]:
+        """Holds colored like the boxed one, inside the climb's box. Nothing is saved."""
+        with db.session(settings.database) as connection:
+            row, attempt, holds = load(connection, map_id)
+        image, info = wall_image(settings, row, attempt)
+        try:
+            return {**hold_suggest.suggest_in_box(image, body.route, body.hold, body.tolerance, holds), "image": {k: v for k, v in info.items() if k != "registered"}}
         except hold_suggest.SuggestionError as error:
             raise HTTPException(422, str(error)) from error
 

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Perspective } from "./api";
-import { Glance, holdApi, ObservedRoute, ProposedHold, RoleProposal, RouteProposal, RouteWall } from "./api";
+import { Glance, holdApi, ObservedRoute, PictureBox, ProposedHold, RoleProposal, RouteProposal, RouteWall } from "./api";
 import { Attempt, BetaResult, Coaching, CoachingCard, clock, ComparisonResult, Feedback, performanceApi, Placement, PlacementReview, api } from "./api";
 
 export const LIMB_WORD: Record<string, string> = { left_foot: "Left foot", right_foot: "Right foot", left_hand: "Left hand", right_hand: "Right hand", left_wrist: "Left hand", right_wrist: "Right hand" };
@@ -287,24 +287,65 @@ const USE_WORD: Record<string, string> = { hand: "hands", foot: "feet", both: "h
 export function RouteSetup({ runId, attemptId, onDone }: { runId: string; attemptId: string; onDone: () => void }) {
   const [wall, setWall] = useState<RouteWall | null>(null);
   const [proposal, setProposal] = useState<RouteProposal | null>(null);
-  const [holds, setHolds] = useState<(ProposedHold & { skip: boolean })[]>([]);
+  const [holds, setHolds] = useState<(ProposedHold & { skip: boolean; added?: boolean })[]>([]);
   const [tolerance, setTolerance] = useState("normal");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [open, setOpen] = useState(false);
+  const [region, setRegion] = useState<PictureBox | null>(null);     // the climb's region, the first box
+  const [sketch, setSketch] = useState<PictureBox | null>(null);
   const svg = useRef<SVGSVGElement>(null);
   useEffect(() => { if (open && !wall) performanceApi.routeWall(runId).then(setWall).catch((e) => setError(e.message)); }, [open, wall, runId]);
 
-  const tap = (event: React.MouseEvent<SVGSVGElement>) => {
-    if (!wall || !svg.current || event.target !== svg.current || busy) return;
-    const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(svg.current.getScreenCTM()!.inverse());
-    const x = point.x / wall.width, y = point.y / wall.height;
-    if (x < 0 || x > 1 || y < 0 || y > 1) return;
+  const pointAt = (clientX: number, clientY: number) => {
+    if (!wall || !svg.current) return null;
+    const point = new DOMPoint(clientX, clientY).matrixTransform(svg.current.getScreenCTM()!.inverse());
+    return { x: point.x / wall.width, y: point.y / wall.height };
+  };
+  const find = (hold: PictureBox) => {
+    if (!region) return;
     setBusy(true); setError("");
-    performanceApi.routeProposal(runId, { x, y, tolerance })
+    performanceApi.routeProposalInBox(runId, { route: region, hold, tolerance })
       .then((result) => { setProposal(result); setHolds(result.holds.map((h) => ({ ...h, skip: false }))); })
       .catch((e) => { setError((e as Error).message); })
       .finally(() => setBusy(false));
+  };
+  // Drag a box around the whole climb, then a box around one of its holds. A click on the second step stands for a small box.
+  const startBox = (event: React.PointerEvent<SVGSVGElement>) => {
+    if (!wall || proposal || busy || event.button !== 0 || event.target !== svg.current) return;
+    const start = pointAt(event.clientX, event.clientY);
+    if (!start) return;
+    event.preventDefault();
+    svg.current!.setPointerCapture(event.pointerId);
+    const startX = event.clientX, startY = event.clientY;
+    const clip = (v: number) => Math.min(1, Math.max(0, v));
+    let last: PictureBox | null = null, dragged = false;
+    const move = (e: PointerEvent) => {
+      const at = pointAt(e.clientX, e.clientY);
+      if (!at) return;
+      dragged = dragged || Math.hypot(e.clientX - startX, e.clientY - startY) >= 8;
+      if (dragged) { last = [clip(Math.min(start.x, at.x)), clip(Math.min(start.y, at.y)), clip(Math.max(start.x, at.x)), clip(Math.max(start.y, at.y))]; setSketch(last); }
+    };
+    const end = () => {
+      window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", end); window.removeEventListener("pointercancel", end);
+      setSketch(null);
+      if (!region) {
+        if (last) { setRegion(last); setError(""); } else setError("Drag a box around your whole climb first: press, drag across it, and let go.");
+        return;
+      }
+      const half = 0.035 * 1.3, aspect = wall.width / wall.height;
+      find(last ?? [clip(start.x - half), clip(start.y - half * aspect), clip(start.x + half), clip(start.y + half * aspect)]);
+    };
+    window.addEventListener("pointermove", move); window.addEventListener("pointerup", end); window.addEventListener("pointercancel", end);
+  };
+  // After the proposal, a click on bare wall adds a hold the color match missed, sized like the proposed ones.
+  const addMissed = (event: React.MouseEvent<SVGSVGElement>) => {
+    if (proposal?.status !== "proposed" || busy || event.target !== svg.current) return;
+    const at = pointAt(event.clientX, event.clientY);
+    if (!at || at.x < 0 || at.x > 1 || at.y < 0 || at.y > 1) return;
+    const radii = holds.map((h) => h.radius).sort((a, b) => a - b);
+    const radius = radii.length ? radii[Math.floor(radii.length / 2)] : 0.03;
+    setHolds((list) => [...list, { x: at.x, y: at.y, radius, role: "", use: "", visited_by: [], skip: false, added: true }]);
   };
   // Clicking a proposed hold cycles it: route hold, start hold, left out.
   const cycle = (index: number) => setHolds((list) => list.map((h, i) => i !== index ? h
@@ -323,7 +364,7 @@ export function RouteSetup({ runId, attemptId, onDone }: { runId: string; attemp
 
   if (!open) return (
     <div data-testid="route-setup-intro">
-      <p>Set up your route in two clicks: click one hold of your route, then click your start hold. The app finds the other holds of that color and proposes the finish and which holds your hands and feet used.</p>
+      <p>Set up your route in three steps: drag a box around your whole climb, drag a box around one of its holds, then click your start hold. The app finds the other holds like it inside the box and proposes the finish and which holds your hands and feet used.</p>
       <button className="button primary" data-testid="route-setup-open" onClick={() => setOpen(true)}>Set up my route</button>
     </div>
   );
@@ -333,19 +374,24 @@ export function RouteSetup({ runId, attemptId, onDone }: { runId: string; attemp
       {!wall ? <p className="muted" role="status">Building a clear picture of the wall…</p> : (
         <>
           <p className="notice-text small-text" role="status" data-testid="route-step">
-            {!proposal ? "Step 1 of 2: click directly on one hold of your route, on its most colorful part."
+            {!proposal ? (busy ? "Finding holds like that one…" : region ? "Step 2 of 3: drag a box around one hold of your route, close to its edges." : "Step 1 of 3: drag a box around your whole climb: all of its holds, and as little else as you can.")
               : proposal.status !== "proposed" ? proposal.reason
-              : starts === 0 ? "Step 2 of 2: click your start hold or holds. Click a wrong outline twice to leave it out."
-              : "Check the outlines, then save. You can still adjust everything in the hold editor."}
+              : starts === 0 ? "Step 3 of 3: click your start hold or holds. Click a wrong outline twice to leave it out, or click the wall to add a hold that was missed."
+              : "Check the outlines, then save. Click the wall to add a missed hold. You can still adjust everything in the hold editor."}
           </p>
           <div className="beta-stage" style={{ aspectRatio: `${wall.width} / ${wall.height}` }}>
             <img src={wall.image_url} alt="Wall picture combined from the video, with the climber removed" />
-            <svg ref={svg} viewBox={`0 0 ${wall.width} ${wall.height}`} onClick={tap} data-testid="route-setup-svg" style={{ cursor: proposal ? "default" : "crosshair" }}>
-              {holds.map((h, index) => (
+            <svg ref={svg} viewBox={`0 0 ${wall.width} ${wall.height}`} onPointerDown={startBox} onClick={addMissed} data-testid="route-setup-svg" data-step={proposal ? "start" : region ? "hold" : "region"}
+              style={{ cursor: proposal?.status === "proposed" ? "copy" : proposal ? "default" : "crosshair", touchAction: proposal ? undefined : "none" }}>
+              {region && <rect x={region[0] * wall.width} y={region[1] * wall.height} width={(region[2] - region[0]) * wall.width} height={(region[3] - region[1]) * wall.height}
+                fill="none" stroke="#fff" strokeWidth={wall.width / 300} strokeDasharray={`${wall.width / 80} ${wall.width / 120}`} pointerEvents="none" data-testid="route-region" />}
+              {sketch && <rect x={sketch[0] * wall.width} y={sketch[1] * wall.height} width={(sketch[2] - sketch[0]) * wall.width} height={(sketch[3] - sketch[1]) * wall.height}
+                fill={region ? "rgba(214,51,132,.15)" : "rgba(255,255,255,.12)"} stroke={region ? "#d63384" : "#fff"} strokeWidth={wall.width / 300} pointerEvents="none" />}
+              {holds.map((h, index) => [h, index] as const).sort((a, b) => b[0].radius - a[0].radius).map(([h, index]) => (   // larger outlines underneath, so a small hold inside one stays clickable
                 <g key={index} opacity={h.skip ? 0.35 : 1}>
                   <circle cx={h.x * wall.width} cy={h.y * wall.height} r={h.radius * wall.width + wall.width / 200} fill="rgba(0,0,0,0.001)"
-                    stroke={h.skip ? "#999" : h.role === "start" ? "#2fbf71" : h.role === "finish" ? "#e0245e" : "#ffc800"} strokeWidth={wall.width / 160} strokeDasharray={h.visited_by.length ? undefined : `${wall.width / 90}`}
-                    role="button" tabIndex={0} data-testid="proposed-hold" data-role={h.skip ? "skip" : h.role} aria-label={`Proposed hold ${index + 1}: ${h.skip ? "left out" : h.role || "route hold"}, use ${USE_WORD[h.use]}. Activate to change.`}
+                    stroke={h.skip ? "#999" : h.role === "start" ? "#2fbf71" : h.role === "finish" ? "#e0245e" : h.added ? "#fff" : "#ffc800"} strokeWidth={wall.width / 160} strokeDasharray={h.visited_by.length || h.added ? undefined : `${wall.width / 90}`}
+                    role="button" tabIndex={0} data-testid="proposed-hold" data-role={h.skip ? "skip" : h.role} data-added={h.added ? "true" : undefined} aria-label={`${h.added ? "Added" : "Proposed"} hold ${index + 1}: ${h.skip ? "left out" : h.role || "route hold"}, use ${USE_WORD[h.use]}. Activate to change.`}
                     onClick={(e) => { e.stopPropagation(); cycle(index); }} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); cycle(index); } }} style={{ cursor: "pointer" }} />
                   <text x={h.x * wall.width} y={h.y * wall.height - h.radius * wall.width - wall.width / 90} textAnchor="middle" fontSize={wall.width / 30} fontWeight="700" fill="#fff" stroke="#000" strokeWidth={wall.width / 400} paintOrder="stroke" pointerEvents="none">{h.skip ? "" : h.role === "start" ? "START" : h.role === "finish" ? "FINISH" : ""}</text>
                 </g>
@@ -355,13 +401,14 @@ export function RouteSetup({ runId, attemptId, onDone }: { runId: string; attemp
           <p className="muted small-text">{wall.detail}</p>
           {proposal?.status === "proposed" && (
             <>
-              <p className="small-text" data-testid="route-summary">{kept.length} holds. Green is start, red is the proposed finish (the highest hold), yellow is the rest. Solid outlines are holds a tracked hand or foot rested near; dashed ones share the color only. Proposed use is set for {kept.filter((h) => h.use).length} of them.</p>
+              <p className="small-text" data-testid="route-summary">{kept.length} holds. Green is start, red is the proposed finish (the highest hold), yellow is the rest{holds.some((h) => h.added && !h.skip) ? ", white is a hold you added" : ""}. Solid yellow outlines are holds a tracked hand or foot rested near; dashed ones share the color only. Proposed use is set for {kept.filter((h) => h.use).length} of them.</p>
               <ul className="plain-list small-text">{[...proposal.notes.filter((n) => starts === 0 || !n.startsWith("Choose your start")), proposal.disclaimer ?? "", proposal.color_note].filter(Boolean).map((note) => <li key={note}>{note}</li>)}</ul>
             </>
           )}
           <div className="row tight">
             <button className="button primary" data-testid="route-save" disabled={busy || starts === 0 || !finish || kept.length < 3} onClick={() => void save()}>Use this route</button>
             {proposal && <button className="button" data-testid="route-retry" onClick={() => { setProposal(null); setHolds([]); }}>Pick a different hold</button>}
+            {region && <button className="button" data-testid="route-redraw" onClick={() => { setRegion(null); setProposal(null); setHolds([]); }}>Redraw the climb's box</button>}
             <label className="small-text">Color match <select value={tolerance} data-testid="route-tolerance" onChange={(e) => setTolerance(e.target.value)}><option value="strict">Strict</option><option value="normal">Normal</option><option value="loose">Loose</option></select></label>
           </div>
           {proposal?.status === "proposed" && !finish && <p className="muted small-text">The proposed finish was left out. Set the finish in the hold editor after saving, or pick again.</p>}

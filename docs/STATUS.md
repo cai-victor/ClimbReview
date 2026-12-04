@@ -1,10 +1,51 @@
 # ClimbReview status
 
-Last updated 2026-12-04 after loosening the sequence rules one at a time when nothing fits. Start with `docs/WALL_GEOMETRY_REPORT.md`, `docs/AUTOMATION_REPORT.md`, `docs/ROUTE_TOOLS_REPORT.md` and `docs/PERFORMANCE_REPORT.md` for the latest work, `docs/FOOTWORK_REPORT.md` for foot tracking, and `docs/MORNING_REPORT.md` for the earlier overnight run.
+Last updated 2026-12-04 after replacing tap color matching with a two-box hold finder. Start with `docs/WALL_GEOMETRY_REPORT.md`, `docs/AUTOMATION_REPORT.md`, `docs/ROUTE_TOOLS_REPORT.md` and `docs/PERFORMANCE_REPORT.md` for the latest work, `docs/FOOTWORK_REPORT.md` for foot tracking, and `docs/MORNING_REPORT.md` for the earlier overnight run.
 
 ## Bottom line
 
 The local app, analysis pipeline, two detectors, review flow, exports, evaluation tooling, blind reference labeling, and manual reference-frame hold marking are implemented and tested. An experimental wrist-motion forecast and a camera-compensation study also exist, separately from the default analysis. **The provisional feasibility gate is not met** on the user's phone clips, because of camera motion on earlier handheld recordings and hidden wrists even on the new tripod clips. No independent human labels or user study exist, so **event accuracy is unknown**.
+
+## Find holds by color with two dragged boxes (2026-12-04)
+
+The user found tap-based color matching still unreliable. "Find holds by color" in the hold editor is now two drags:
+1. A box around the whole climb. It is remembered per map in this browser, and "Redraw the climb's region" clears it.
+2. A box around one hold.
+
+`hold_suggest.suggest_in_box` (`box-suggest-v1`, D123) separates the boxed hold with GrabCut. It then learns two color histograms from the picture, one for that hold and one for the rest of the region, and outlines regions that are much more like the hold. The boxed hold comes first.
+
+The new endpoint is `POST /api/hold-maps/{id}/suggestions-in-box`. It takes `{route: [x0,y0,x1,y1], hold: [x0,y0,x1,y1], tolerance}` and saves nothing.
+
+The route setup on an attempt's Route tab ("Set up my route") uses the same two drags, then a click on the start hold ("Step 1 of 3" to "Step 3 of 3"). Its endpoint is `POST /api/analyses/{run_id}/route-proposal-in-box` with the same body. A plain click on step 1 is refused with a hint to drag. In both places larger outlines are drawn underneath smaller ones, so a small hold inside a big outline can still be clicked.
+
+After step 3, a click on bare wall adds a hold the color match missed. It gets the median size of the proposed holds, has a solid white outline, and is saved with the others. Clicking it cycles it like a proposed hold: start, then left out. In the Mac app, on IMG_7852 (1), a click on the wall after the proposal added a white outline (not saved). `simple.spec.ts` adds one hold this way and checks the saved map has one more hold than was proposed (10 for 9).
+
+The sequence replay ("Other sequences to test", and the same figure in the planner) now plays on the hold map's wall picture with the climber removed (`/api/hold-maps/{id}/wall-image`, sent as `wall_url` in the coaching hold map) instead of the single video frame. It falls back to the frame if that picture cannot load. When the map has no picture of its own yet, the one the route setup built for the same frame and analysis is copied instead of rebuilt. On the browser version's IMG_7852 map that took 0.03 s instead of 2.7 s, and the picture was byte-identical. In the Mac app, IMG_7852 (1)'s Route tab showed the sketch on the clean wall. `simple.spec.ts` checks the replay uses the wall picture and that it loads.
+
+In the installed Mac app (/Applications/ClimbReview.app, rebuilt with `bash desktop/build_macos.sh --install`), on IMG_7852 (1), the Route tab showed the three steps; a region drag and a box around one dark blue hold reached "Step 3 of 3" with outlines and a proposed finish. Nothing was saved.
+
+| Walls | Same-color marks found: two boxes / old tap | Outlines on a mark: two boxes / old tap | Wrong-color outlines: two boxes / old tap |
+|---|---|---|---|
+| Tuning (52 marks) | 285/426 / 202/426 | 78% / 69% | 35 / 39 |
+| Held back (19 marks) | 62/106 / 60/106 | 91% / 91% | 6 / 14 |
+
+The boxed hold itself was outlined correctly in 48/52 tuning cases and 19/19 held-back cases. With a looser 1.6× box, offset by a quarter radius, the figures were 51/52 and 19/19. Each call takes about 0.12 s. The marks' colors were read by eye from the contact sheet, an AI-assisted reading used only for scoring.
+
+In the in-app browser, on IMG_7852's empty "Route 1" map at 00:00.0 (climber in view), a region box and a box around one dark blue hold outlined 9 holds. All 9 were on holds marked in "My route", and they covered 9 of its 13 holds. The outlines were discarded and the test region cleared; both maps are unchanged (13 and 0 holds).
+
+Verification:
+- 360 backend tests pass, 6 of them new. They cover:
+  - lit and shaded holds, ignoring other colors and anything outside the region;
+  - a pale hold on a white wall;
+  - tiny holds;
+  - a black hold on a red panel;
+  - existing marks and boxes that cannot be used;
+  - the API.
+- These browser tests pass, using the cached headless shell 1255 through a temporary config: `route-tools.spec.ts`, now driving the two drags, `simple.spec.ts`, now driving the three-step route setup, plus `holds.spec.ts` and `performance.spec.ts`.
+
+Known limits:
+- Light blue on white is still the weakest case (46/110 found on that wall).
+- Holds the color of the wall cannot be separated.
 
 ## Sequence rules loosened one at a time when nothing fits (2026-12-04)
 

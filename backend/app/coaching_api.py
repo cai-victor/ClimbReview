@@ -16,7 +16,7 @@ from .analysis import beta, coaching, hold_suggest, route_auto
 from fastapi.responses import FileResponse
 
 from .holds import frame_path
-from .route_tools import SuggestRequest, build_wall_image, planning_geometry, wall_paths
+from .route_tools import BoxSuggestRequest, SuggestRequest, build_wall_image, planning_geometry, wall_paths
 from .settings import Settings, require_id
 
 COMPARE_MIN_COVERAGE = 0.6
@@ -99,6 +99,7 @@ def register_coaching(app: FastAPI, get_settings) -> None:
         context = {"usable": usable, "holds": chosen["holds"], "message": ALIGNMENT_MESSAGES.get(status, ""), "map": chosen}
         public = {"id": chosen["id"], "name": chosen["name"], "hold_count": len(chosen["holds"]), "reference_frame_ms": chosen["reference_frame_ms"],
                   "alignment": check, "usable": usable, "message": context["message"], "frame_url": f"/api/attempts/{attempt_id}/frame?ms={chosen['reference_frame_ms']}",
+                  "wall_url": f"/api/hold-maps/{chosen['id']}/wall-image",
                   "holds": [{k: h[k] for k in ("id", "x", "y", "radius", "route", "hold_type", "role", "use", "pull", "start_limb")} for h in chosen["holds"]]}
         return context, public
 
@@ -265,9 +266,8 @@ def register_coaching(app: FastAPI, get_settings) -> None:
         result = route_auto.assign_roles(holds, rests, attempt["width"], attempt["height"], series["L_px"])
         return {**result, "status": "proposed"}
 
-    @router.post("/api/analyses/{run_id}/route-proposal")
-    def route_proposal(run_id: str, body: SuggestRequest, settings: Settings = Depends(get_settings)) -> dict[str, Any]:
-        """Holds in the tapped color on the clear wall picture, each with a proposed role and use. Nothing is saved."""
+    def proposal_from(run_id: str, settings: Settings, find) -> dict[str, Any]:
+        """Holds found by `find(image)` on the clear wall picture, each with a proposed role and use. Nothing is saved."""
         with db.session(settings.database) as connection:
             job, attempt, directory = load_run(connection, run_id, settings)
         files = proposal_inputs(job, attempt, directory)
@@ -275,12 +275,22 @@ def register_coaching(app: FastAPI, get_settings) -> None:
         reference_ms = samples[len(samples) // 2]["t"]            # mid-attempt, so most frames line up with it closely
         image, info = build_wall_image(settings, attempt, reference_ms, wall_cache(settings, attempt, job, reference_ms), job["id"])
         try:
-            suggestion = hold_suggest.suggest(image, body.x, body.y, body.tolerance)
+            suggestion = find(image)
         except hold_suggest.SuggestionError as error:
             raise HTTPException(422, str(error)) from error
         proposal = propose_for(suggestion["suggestions"], info, files, attempt)
         merged = [{**s, **(proposal["holds"][i] if proposal["status"] == "proposed" else {"role": "", "use": "", "visited_by": []})} for i, s in enumerate(suggestion["suggestions"])]
-        return {**proposal, "holds": merged, "seed_color": suggestion["seed_color"], "reference_frame_ms": reference_ms, "wall": info["detail"], "color_note": suggestion["note"]}
+        return {**proposal, "holds": merged, "seed_color": suggestion.get("seed_color", ""), "reference_frame_ms": reference_ms, "wall": info["detail"], "color_note": suggestion["note"]}
+
+    @router.post("/api/analyses/{run_id}/route-proposal")
+    def route_proposal(run_id: str, body: SuggestRequest, settings: Settings = Depends(get_settings)) -> dict[str, Any]:
+        """Holds in the tapped color, each with a proposed role and use."""
+        return proposal_from(run_id, settings, lambda image: hold_suggest.suggest(image, body.x, body.y, body.tolerance))
+
+    @router.post("/api/analyses/{run_id}/route-proposal-in-box")
+    def route_proposal_in_box(run_id: str, body: BoxSuggestRequest, settings: Settings = Depends(get_settings)) -> dict[str, Any]:
+        """Holds like the boxed one inside the climb's box, each with a proposed role and use."""
+        return proposal_from(run_id, settings, lambda image: hold_suggest.suggest_in_box(image, body.route, body.hold, body.tolerance))
 
     @router.get("/api/analyses/{run_id}/route-wall")
     def route_wall(run_id: str, settings: Settings = Depends(get_settings)) -> dict[str, Any]:

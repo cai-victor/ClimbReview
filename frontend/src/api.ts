@@ -153,7 +153,10 @@ export interface HoldMap {
 export interface ScaleCheck { torso_cm: number; plausible: boolean; range_cm: [number, number]; message: string | null }
 export interface WallInfo { basis: string; frames_used: number; never_clear_fraction: number | null; detail: string; image_url: string; combined: boolean }
 export interface MapScale { x1: number; y1: number; x2: number; y2: number; cm: number }
-export interface HoldSuggestion { x: number; y: number; radius: number }
+export interface HoldSuggestion { x: number; y: number; radius: number; sample?: boolean }
+/** A dragged box, as fractions of the picture: left, top, right, bottom. */
+export type PictureBox = [number, number, number, number];
+export interface BoxSuggestionResult { suggestions: HoldSuggestion[]; colored: boolean; note: string; image: { basis: string; detail: string } }
 export interface SuggestionResult { suggestions: HoldSuggestion[]; seed_color: string; note: string; image: { basis: string; detail: string } }
 export interface PlanResult extends BetaResult { body?: { torso_cm: number; arm_cm: number; leg_cm: number }; scale_check?: ScaleCheck | null; hold_map: (HoldMapSummary & { width: number; height: number }) | null }
 export type HoldBody = Omit<Hold, "id">;
@@ -165,6 +168,8 @@ export const holdApi = {
   addHold: (mapId: string, body: HoldBody) => request<HoldMap>(`/api/hold-maps/${mapId}/holds`, jsonInit("POST", body)),
   editHold: (mapId: string, id: string, body: HoldBody) => request<HoldMap>(`/api/hold-maps/${mapId}/holds/${id}`, jsonInit("PUT", body)),
   suggest: (mapId: string, body: { x: number; y: number; tolerance: string }) => request<SuggestionResult>(`/api/hold-maps/${mapId}/suggestions`, jsonInit("POST", body)),
+  suggestInBox: (mapId: string, body: { route: PictureBox; hold: PictureBox; tolerance: string }) =>
+    request<BoxSuggestionResult>(`/api/hold-maps/${mapId}/suggestions-in-box`, jsonInit("POST", body)),
   putScale: (mapId: string, body: MapScale) => request<MapScale>(`/api/hold-maps/${mapId}/scale`, jsonInit("PUT", body)),
   get: (mapId: string) => request<HoldMap>(`/api/hold-maps/${mapId}`),
   fit: (mapId: string, body: { x: number; y: number; tolerance: string }) => request<{ x: number; y: number; radius: number; note: string }>(`/api/hold-maps/${mapId}/fit`, jsonInit("POST", body)),
@@ -195,7 +200,7 @@ export type Story = { available: false; reason: string; note: string } | {
 };
 export interface PlacementReview { status: "unreviewed" | "on_marked_hold" | "on_unmarked_hold" | "intentional_smear" | "not_placed" | "cannot_tell"; hold_id: string | null; note: string }
 export interface Placement { id: string; limb: string; event_id: string; landing_ms: number; review_ms: number; x: number; y: number; anchor: string; proximity: string; settle_excursion_L: number; nearest_hold: { hold_index: number; hold_id: string; edge_L: number } | null; review: PlacementReview }
-export interface HoldMapSummary { id: string; name: string; hold_count: number; reference_frame_ms: number; usable: boolean; message: string; frame_url: string; holds: Hold[]; alignment: { status: string; max_corner_motion_px: number | null; frames_measured: number; frames_checked: number } | null }
+export interface HoldMapSummary { id: string; name: string; hold_count: number; reference_frame_ms: number; usable: boolean; message: string; frame_url: string; wall_url?: string; holds: Hold[]; alignment: { status: string; max_corner_motion_px: number | null; frames_measured: number; frames_checked: number } | null }
 export interface Coaching {
   available: boolean; reason?: string; needs_reanalysis?: boolean; version: string; disclaimer: string; cards: CoachingCard[]; cards_omitted: number;
   not_flagged: { start_ms: number; text: string }[]; cannot_evaluate: { start_ms: number; text: string }[]; placements: Placement[]; hold_map: HoldMapSummary | null;
@@ -229,6 +234,8 @@ export interface ObservedRoute { visits: { limb: string; start_ms: number; end_m
 export const performanceApi = {
   routeWall: (runId: string) => request<RouteWall>(`/api/analyses/${runId}/route-wall`),
   routeProposal: (runId: string, body: { x: number; y: number; tolerance: string }) => request<RouteProposal>(`/api/analyses/${runId}/route-proposal`, jsonInit("POST", body)),
+  routeProposalInBox: (runId: string, body: { route: PictureBox; hold: PictureBox; tolerance: string }) =>
+    request<RouteProposal>(`/api/analyses/${runId}/route-proposal-in-box`, jsonInit("POST", body)),
   roleProposal: (runId: string, mapId: string) => request<RoleProposal>(`/api/analyses/${runId}/hold-maps/${mapId}/role-proposal`),
   coaching: (runId: string) => request<Coaching>(`/api/analyses/${runId}/coaching`),
   putDecision: (runId: string, cueId: string, body: Feedback) => request<Feedback>(`/api/analyses/${runId}/coaching/${cueId}`, jsonInit("PUT", body)),

@@ -1,5 +1,5 @@
 import { MouseEvent, PointerEvent as ReactPointerEvent, useCallback, useEffect, useRef, useState } from "react";
-import { api, Attempt, clock, Hold, HoldBody, holdApi, HoldMap, HoldSuggestion, StartLimb, WallGeometry, WallInfo } from "./api";
+import { api, Attempt, clock, Hold, HoldBody, holdApi, HoldMap, HoldSuggestion, PictureBox, StartLimb, WallGeometry, WallInfo } from "./api";
 import { PerspectiveNote } from "./Performance";
 
 type Mode = "add" | "suggest" | "scale";
@@ -36,6 +36,15 @@ const isVolume = (hold: Hold) => !isTopOut(hold) && hold.hold_type.trim().toLowe
 const typing = (target: EventTarget | null) => target instanceof HTMLElement && (target.tagName === "TEXTAREA" || target.tagName === "SELECT" || (target instanceof HTMLInputElement && target.type !== "range" && target.type !== "checkbox"));
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
 
+// The climb's region is kept per map in this browser, so finding the next color takes one drag.
+const regionKey = (mapId: string) => `climbreview.climbRegion.${mapId}`;
+const savedRegion = (mapId: string): PictureBox | null => {
+  try { const value = JSON.parse(window.localStorage.getItem(regionKey(mapId)) ?? "null"); return Array.isArray(value) && value.length === 4 ? value as PictureBox : null; } catch { return null; }
+};
+const rememberRegion = (mapId: string, box: PictureBox | null) => {
+  try { if (box) window.localStorage.setItem(regionKey(mapId), JSON.stringify(box)); else window.localStorage.removeItem(regionKey(mapId)); } catch { /* a convenience only */ }
+};
+const MIN_BOX_PX = 8;             // on screen: a smaller drag is a click
 const wallKey = (mapId: string) => `climbreview.clearWall.${mapId}`;
 const wallChoice = (mapId: string) => { try { return window.localStorage.getItem(wallKey(mapId)) === "1"; } catch { return false; } };
 const rememberWall = (mapId: string, on: boolean) => { try { if (on) window.localStorage.setItem(wallKey(mapId), "1"); else window.localStorage.removeItem(wallKey(mapId)); } catch { /* the choice is a convenience only */ } };
@@ -56,6 +65,8 @@ export function HoldEditor({ attemptId }: { attemptId: string }) {
   const [tolerance, setTolerance] = useState("normal");
   const [suggestions, setSuggestions] = useState<HoldSuggestion[]>([]);
   const [suggestNote, setSuggestNote] = useState("");
+  const [region, setRegion] = useState<PictureBox | null>(null);       // the climb's region, the first box
+  const [sketch, setSketch] = useState<PictureBox | null>(null);       // the box being dragged
   const [scalePoints, setScalePoints] = useState<{ x: number; y: number }[]>([]);
   const [scaleValue, setScaleValue] = useState("");
   const [scaleUnit, setScaleUnit] = useState<"cm" | "in">("cm");
@@ -87,6 +98,7 @@ export function HoldEditor({ attemptId }: { attemptId: string }) {
   useEffect(() => {
     setWall(null); setGeometry(null); setShowWall(false); setWallState("idle");
     history.current = []; renamed.current = {}; setUndoable(0); setSuggestions([]); setSuggestNote(""); setMode("add");
+    setRegion(activeId ? savedRegion(activeId) : null); setSketch(null);
     // The combined picture is built only when asked for. A map where it was chosen before loads it again, which is quick once built.
     if (activeId && wallChoice(activeId)) void buildWall(activeId);
   }, [activeId]);
@@ -151,24 +163,59 @@ export function HoldEditor({ attemptId }: { attemptId: string }) {
     const at = pointAt(event.clientX, event.clientY);
     if (!at || at.x < 0 || at.x > 1 || at.y < 0 || at.y > 1) return; // click on the letterbox band
     const { x, y } = at;
-    if (mode === "suggest") {
-      setError(""); setBusy(true);
-      holdApi.suggest(active.id, { x, y, tolerance })
-        .then((result) => {
-          // Outlines from an earlier color stay, and the next click adds by hand again: looking for a color is one click, not a mode to get stuck in.
-          const apart = (a: HoldSuggestion, b: HoldSuggestion) => Math.hypot((a.x - b.x) * active.width, (a.y - b.y) * active.height) > Math.max(a.radius, b.radius) * active.width;
-          setSuggestions((kept) => [...kept, ...result.suggestions.filter((item) => kept.every((other) => apart(item, other)))]);
-          setSuggestNote(result.suggestions.length ? `${result.suggestions.length} new outline${result.suggestions.length === 1 ? "" : "s"} in the color you clicked. ${result.note}` : "Nothing else in that color looked like a hold. Try the loose setting, or add the holds by hand.");
-          setMode("add");
-        })
-        .catch((e) => { setSuggestNote(""); setError((e as Error).message); })
-        .finally(() => setBusy(false));
-      return;
-    }
+    if (mode === "suggest") return;          // finding by color is done by dragging boxes, in startBox
     if (mode === "scale") { setScalePoints((points) => (points.length >= 2 ? [{ x, y }] : [...points, { x, y }])); return; }
     void run(() => holdApi.addHold(active.id, { x, y, radius: DEFAULT_RADIUS / Math.sqrt(zoom), route, hold_type: "", role: "", use: "", pull: "" })).then((next) => {
       if (next) { const id = next.holds[next.holds.length - 1].id; setSelected(id); record({ kind: "add", ids: [id] }); }
     });
+  };
+  // Finding holds by color: drag a box around the whole climb, then a box around one of its holds.
+  const findInBox = (hold: PictureBox) => {
+    if (!active || !region) return;
+    setError(""); setBusy(true);
+    holdApi.suggestInBox(active.id, { route: region, hold, tolerance })
+      .then((result) => {
+        // Outlines from an earlier color stay, and the next click adds by hand again.
+        const apart = (a: HoldSuggestion, b: HoldSuggestion) => Math.hypot((a.x - b.x) * active.width, (a.y - b.y) * active.height) > Math.max(a.radius, b.radius) * active.width;
+        const fresh = result.suggestions.filter((item) => suggestions.every((other) => apart(item, other)));
+        setSuggestions((kept) => [...kept, ...result.suggestions.filter((item) => kept.every((other) => apart(item, other)))]);
+        const more = fresh.filter((item) => !item.sample).length, boxed = fresh.some((item) => item.sample);
+        setSuggestNote(fresh.length
+          ? `${boxed ? "The hold you boxed" : "No new outline for the hold you boxed (it is already marked)"}${more ? ` and ${more} more like it` : ""}${boxed || more ? " inside the climb's region." : "."} ${more ? "" : "Nothing else in the region looked like it: try the loose setting, or add the rest by hand. "}${result.note}`
+          : "Nothing new was found: the hold you boxed is already marked and nothing else in the region looked like it. Try the loose setting, or add holds by hand.");
+        setMode("add");
+      })
+      .catch((e) => { setSuggestNote(""); setError((e as Error).message); })
+      .finally(() => setBusy(false));
+  };
+  const startBox = (event: ReactPointerEvent<SVGSVGElement>) => {
+    if (mode !== "suggest" || event.button !== 0 || !active || busy) return;
+    const start = pointAt(event.clientX, event.clientY);
+    if (!start) return;
+    event.preventDefault();
+    (event.currentTarget as Element).setPointerCapture(event.pointerId);
+    const startX = event.clientX, startY = event.clientY;
+    const boxTo = (x: number, y: number): PictureBox => [clamp(Math.min(start.x, x), 0, 1), clamp(Math.min(start.y, y), 0, 1), clamp(Math.max(start.x, x), 0, 1), clamp(Math.max(start.y, y), 0, 1)];
+    let last: PictureBox | null = null, dragged = false;
+    const move = (e: PointerEvent) => {
+      const at = pointAt(e.clientX, e.clientY);
+      if (!at) return;
+      dragged = dragged || Math.hypot(e.clientX - startX, e.clientY - startY) >= MIN_BOX_PX;
+      if (dragged) { last = boxTo(at.x, at.y); setSketch(last); }
+    };
+    const end = () => {
+      window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", end); window.removeEventListener("pointercancel", end);
+      setSketch(null);
+      if (!region) {
+        if (!last) { setSuggestNote("Drag a box around the whole climb first: press, drag across it, and let go."); return; }
+        setRegion(last); rememberRegion(active.id, last); setSuggestNote("");
+        return;
+      }
+      // A click instead of a drag stands for a box about one default hold across, around the point.
+      const half = (DEFAULT_RADIUS / Math.sqrt(zoom)) * 1.3, aspect = active.width / active.height;
+      findInBox(last ?? [clamp(start.x - half, 0, 1), clamp(start.y - half * aspect, 0, 1), clamp(start.x + half, 0, 1), clamp(start.y + half * aspect, 0, 1)]);
+    };
+    window.addEventListener("pointermove", move); window.addEventListener("pointerup", end); window.addEventListener("pointercancel", end);
   };
   const accept = async (items: HoldSuggestion[]) => {
     if (!active) return;
@@ -363,13 +410,14 @@ export function HoldEditor({ attemptId }: { attemptId: string }) {
                 <img src={image} alt={`Reference frame at ${clock(active?.reference_frame_ms ?? previewMs)}`} data-testid={useWall ? undefined : "hold-image"} />
                 {active && wall?.combined && <img src={wall.image_url} className={`wall-layer ${useWall ? "on" : ""}`} alt="Wall picture combined from the video, with the climber removed" aria-hidden={!useWall} data-testid={useWall ? "hold-image" : undefined} />}
                 {active && (
-                  <svg ref={svg} viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="xMidYMid meet" data-testid="hold-svg" onClick={addAt}>
+                  <svg ref={svg} viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="xMidYMid meet" data-testid="hold-svg" data-step={mode === "suggest" ? (region ? "hold" : "region") : undefined}
+                    onClick={addAt} onPointerDown={startBox} style={mode === "suggest" ? { touchAction: "none" } : undefined}>
                     {drawn.map(({ item: raw, index }) => {
                       const item = shown(raw), chosen = item.id === selected, arrow = PULL_ARROW[item.pull ?? ""];
                       const limb = item.role === "start" ? START_LIMBS.find((option) => option.value === (item.start_limb ?? ""))?.short : "";
                       const cx = item.x * width, cy = item.y * height, r = item.radius * width;
                       return (
-                        <g key={item.id}>
+                        <g key={item.id} pointerEvents={mode === "suggest" ? "none" : undefined}>
                           <circle cx={cx} cy={cy} r={r} className="hold-mark"
                             fill={chosen ? "rgba(124,92,230,.3)" : "rgba(255,200,0,.2)"} stroke={chosen ? "#7c5ce6" : ROLE_COLOR[item.role]} strokeWidth={stroke} strokeDasharray={isTopOut(item) ? `${stroke * 3} ${stroke * 2}` : isVolume(item) ? `${stroke * 8} ${stroke * 3}` : undefined}
                             tabIndex={0} role="button" aria-label={`Hold ${index + 1}${item.role ? `, ${isTopOut(item) ? "top out" : item.role}` : ""}, position ${Math.round(item.x * 100)}%, ${Math.round(item.y * 100)}%`} data-testid="hold-circle" data-role={item.role}
@@ -384,9 +432,18 @@ export function HoldEditor({ attemptId }: { attemptId: string }) {
                     {showGrid && geometry?.grid_points.map(([x, y], index) => <circle key={`g${index}`} cx={x} cy={y} r={Math.max(2.5, width / 240) / Math.sqrt(zoom)} fill="#22d35e" stroke="#063" strokeWidth="0.6" pointerEvents="none" data-testid="grid-point" />)}
                     {suggestions.map((item, index) => (
                       <circle key={`s${index}`} cx={item.x * width} cy={item.y * height} r={item.radius * width} fill="rgba(214,51,132,.12)" stroke="#d63384" strokeWidth={stroke} strokeDasharray={`${width / 120} ${width / 180}`}
+                        pointerEvents={mode === "suggest" ? "none" : undefined}
                         role="button" tabIndex={0} aria-label={`Suggested hold ${index + 1}. Activate to add it.`} data-testid="hold-suggestion"
                         onClick={(e) => { e.stopPropagation(); void accept([item]); }} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); void accept([item]); } }} />
                     ))}
+                    {region && (mode === "suggest" || suggestions.length > 0) && (
+                      <rect x={region[0] * width} y={region[1] * height} width={(region[2] - region[0]) * width} height={(region[3] - region[1]) * height} fill="none"
+                        stroke="#fff" strokeWidth={stroke * 1.2} strokeDasharray={`${width / 80} ${width / 120}`} pointerEvents="none" data-testid="climb-region" />
+                    )}
+                    {sketch && (
+                      <rect x={sketch[0] * width} y={sketch[1] * height} width={(sketch[2] - sketch[0]) * width} height={(sketch[3] - sketch[1]) * height}
+                        fill={region ? "rgba(214,51,132,.15)" : "rgba(255,255,255,.12)"} stroke={region ? "#d63384" : "#fff"} strokeWidth={stroke * 1.2} pointerEvents="none" data-testid="box-sketch" />
+                    )}
                     {(() => {
                       const line = scalePoints.length ? scalePoints : active.scale ? [{ x: active.scale.x1, y: active.scale.y1 }, { x: active.scale.x2, y: active.scale.y2 }] : [];
                       return (<g pointerEvents="none" data-testid="scale-line">
@@ -432,7 +489,9 @@ export function HoldEditor({ attemptId }: { attemptId: string }) {
             </div>
           )}
           {active
-            ? <p className="muted small-text" data-testid="mode-hint"><strong>{mode === "suggest" ? "Finding holds by color." : mode === "scale" ? "Setting the scale." : "Adding holds by hand."}</strong> {mode === "suggest" ? "Click one hold of your route. Others of that color are outlined in pink, and after that one click the picture goes back to adding holds by hand." : mode === "scale" ? "Click two points on the wall whose real distance apart you know." : `Click the picture to add a hold${suggestions.length ? ", or click a pink outline to accept it" : ""}. Drag a hold to move it, and drag the white handle on its edge to resize it.`} The order you mark holds in does not matter. Cmd+Z or Ctrl+Z undoes the last change. With a hold selected: arrow keys move it, + and − resize it, S, M, F, and T set start, middle, finish, and top out, and Delete removes it. Picture from {clock(active.reference_frame_ms)}.</p>
+            ? <p className="muted small-text" data-testid="mode-hint"><strong>{mode === "suggest" ? "Finding holds by color." : mode === "scale" ? "Setting the scale." : "Adding holds by hand."}</strong> {mode === "suggest" ? (region
+                ? "Drag a box around one hold of the climb, as close to its edges as you can. Holds like it inside the dashed box are outlined in pink, and then the picture goes back to adding holds by hand."
+                : "Drag a box around the whole climb: all of its holds, and as little else as you can. Next you box one of its holds.") : mode === "scale" ? "Click two points on the wall whose real distance apart you know." : `Click the picture to add a hold${suggestions.length ? ", or click a pink outline to accept it" : ""}. Drag a hold to move it, and drag the white handle on its edge to resize it.`} The order you mark holds in does not matter. Cmd+Z or Ctrl+Z undoes the last change. With a hold selected: arrow keys move it, + and − resize it, S, M, F, and T set start, middle, finish, and top out, and Delete removes it. Picture from {clock(active.reference_frame_ms)}.</p>
             : <p className="muted small-text">{pickFromVideo ? "Scrub the video to a moment when the climber covers as few holds as possible, then create the map from that frame." : "Choose the frame, then create a hold map."}</p>}
         </section>
         <section className="card">
@@ -471,7 +530,7 @@ export function HoldEditor({ attemptId }: { attemptId: string }) {
                 <span className={`save-state ${saveState === "error" ? "bad" : ""}`} role="status" data-testid="save-state">{saveState === "saving" ? "Saving…" : saveState === "error" ? "Last change not saved" : saveState === "saved" ? "All changes saved" : "Changes save as you make them"}</span></div>
               <div className="row tight" role="group" aria-label="What a click on the picture does">
                 <button className={`button small ${mode === "add" ? "active" : ""}`} aria-pressed={mode === "add"} data-testid="mode-add" onClick={() => setMode("add")}>Add holds by hand</button>
-                <button className={`button small ${mode === "suggest" ? "active" : ""}`} aria-pressed={mode === "suggest"} data-testid="mode-suggest" title="The next click on the picture outlines holds of that color. After it, clicks add holds by hand again." onClick={() => setMode("suggest")}>Find holds by color</button>
+                <button className={`button small ${mode === "suggest" ? "active" : ""}`} aria-pressed={mode === "suggest"} data-testid="mode-suggest" title="Drag a box around the climb, then a box around one of its holds. Holds like it are outlined." onClick={() => setMode("suggest")}>Find holds by color</button>
                 <button className={`button small ${mode === "scale" ? "active" : ""}`} aria-pressed={mode === "scale"} data-testid="mode-scale" onClick={() => { setMode("scale"); setScalePoints([]); }}>Set scale</button>
               </div>
               {(mode === "suggest" || suggestions.length > 0 || suggestNote) && (
@@ -489,7 +548,8 @@ export function HoldEditor({ attemptId }: { attemptId: string }) {
                       <button className="button small" data-testid="clear-suggestions" onClick={() => { setSuggestions([]); setSuggestNote(""); }}>Discard</button>
                     </div>
                   )}
-                  <p className="muted small-text">{mode === "suggest" ? "Waiting for one click on a hold of your route. " : ""}Dashed pink outlines are only suggestions and are not saved until you accept them. Click one to add it, or keep adding holds by hand: the outlines stay until you discard them.{mode !== "suggest" ? <> <button className="link" data-testid="suggest-again" onClick={() => setMode("suggest")}>Find another color</button></> : null}</p>
+                  <p className="muted small-text" data-testid="suggest-step">{mode === "suggest" ? (region ? "Step 2 of 2: drag a box around one hold of the climb. " : "Step 1 of 2: drag a box around the whole climb. ") : ""}Dashed pink outlines are only suggestions and are not saved until you accept them. Click one to add it, or keep adding holds by hand: the outlines stay until you discard them.{mode !== "suggest" ? <> <button className="link" data-testid="suggest-again" onClick={() => setMode("suggest")}>Find another color</button></> : null}
+                    {region && <> <button className="link" data-testid="redraw-region" onClick={() => { setRegion(null); if (active) rememberRegion(active.id, null); setMode("suggest"); }}>Redraw the climb's region</button></>}</p>
                 </div>
               )}
               {mode === "scale" && (

@@ -292,6 +292,105 @@ def test_suggest_confirm_scale_and_plan_on_a_photo(env, tmp_path):
     assert client.get(f"/api/hold-maps/{mid}").json()["scale"]["cm"] == 240
 
 
+# ---- finding holds from two dragged boxes
+
+def box_around(center, radius, image, margin=1.3):
+    """The hold box a climber might drag: a little larger than the hold, as fractions of the picture."""
+    height, width = image.shape[:2]
+    half = radius * margin
+    return ((center[0] - half) / width, (center[1] - half) / height, (center[0] + half) / width, (center[1] + half) / height)
+
+
+def climb_wall():
+    """Blue holds of several sizes, some half in shadow, a red hold among them, and blue holds outside the climb's region."""
+    image = np.full((800, 600, 3), WALL, np.uint8)
+    inside = [((150, 650), 14), ((300, 560), 22), ((200, 420), 10), ((330, 300), 18), ((180, 170), 26)]
+    for index, (center, radius) in enumerate(inside):
+        if index % 2:
+            shaded_hold(image, center, radius, BLUE)
+        else:
+            cv2.circle(image, center, radius, BLUE, -1)
+    cv2.circle(image, (260, 480), 16, RED, -1)
+    outside = [((520, 600), 15), ((530, 200), 15)]
+    for center, radius in outside:
+        cv2.circle(image, center, radius, BLUE, -1)
+    return image, inside, outside
+
+
+def near(found, center, image, reach=10):
+    height, width = image.shape[:2]
+    return any(np.hypot(item["x"] * width - center[0], item["y"] * height - center[1]) <= reach for item in found)
+
+
+def test_boxing_one_hold_finds_the_others_of_its_color_only_inside_the_climb():
+    image, inside, outside = climb_wall()
+    route = (60 / 600, 120 / 800, 400 / 600, 720 / 800)
+    result = hs.suggest_in_box(image, route, box_around(*inside[1], image))
+    found = result["suggestions"]
+    assert result["method"] == "box-suggest-v1" and result["colored"]
+    assert found[0]["sample"] and near(found[:1], inside[1][0], image)                      # the boxed hold comes first
+    assert abs(found[0]["radius"] * 600 - inside[1][1]) <= 4                               # outlined to its size, shaded half included
+    assert all(near(found, center, image) for center, _ in inside)                         # every blue hold of the climb, lit or shaded
+    assert not near(found, (260, 480), image, 14)                                          # not the red hold
+    assert not any(near(found, center, image, 20) for center, _ in outside)                # nothing outside the climb's region
+    assert sum(item["sample"] for item in found) == 1
+
+
+def test_a_pale_hold_on_a_white_wall_is_found_from_its_box():
+    image = np.full((600, 400, 3), (236, 238, 240), np.uint8)
+    pale = (235, 205, 175)                                                                  # light blue, close to the wall's white
+    spots = [((120, 480), 16), ((260, 380), 20), ((150, 250), 14), ((280, 130), 18)]
+    for center, radius in spots:
+        cv2.circle(image, center, radius, pale, -1)
+    found = hs.suggest_in_box(image, (0.05, 0.05, 0.95, 0.95), box_around(*spots[1], image))["suggestions"]
+    assert all(near(found, center, image) for center, _ in spots) and len(found) == len(spots)
+
+
+def test_small_holds_are_found_when_the_box_is_small():
+    image = np.full((1280, 720, 3), (170, 190, 120), np.uint8)                             # a teal wall
+    dark_blue = (110, 50, 30)
+    spots = [((200, 1000), 6), ((350, 850), 7), ((260, 700), 5), ((420, 560), 6), ((300, 420), 8)]
+    for center, radius in spots:
+        cv2.circle(image, center, radius, dark_blue, -1)
+    found = hs.suggest_in_box(image, (0.15, 0.25, 0.75, 0.85), box_around(*spots[0], image, 1.6))["suggestions"]
+    assert all(near(found, center, image, 6) for center, _ in spots)
+
+
+def test_a_black_hold_box_finds_black_holds_and_not_the_colored_panel():
+    image = np.full((600, 400, 3), WALL, np.uint8)
+    cv2.rectangle(image, (200, 0), (400, 600), (60, 60, 200), -1)                          # a red panel across half the region
+    spots = [((100, 450), 15), ((300, 400), 18), ((120, 200), 15), ((280, 150), 14)]
+    for center, radius in spots:
+        cv2.circle(image, center, radius, (35, 35, 35), -1)
+    result = hs.suggest_in_box(image, (0.02, 0.02, 0.98, 0.98), box_around(*spots[0], image))
+    assert not result["colored"] and all(near(result["suggestions"], center, image) for center, _ in spots)
+    assert all(item["radius"] * 400 < 30 for item in result["suggestions"])                 # the panel is not outlined
+
+
+def test_box_suggestions_skip_existing_marks_and_refuse_unusable_boxes():
+    image, inside, _ = climb_wall()
+    route = (60 / 600, 120 / 800, 400 / 600, 720 / 800)
+    marked = [{"x": center[0] / 600, "y": center[1] / 800, "radius": radius / 600} for center, radius in inside[:2]]
+    found = hs.suggest_in_box(image, route, box_around(*inside[1], image), existing=marked)["suggestions"]
+    assert not any(near(found, center, image) for center, _ in inside[:2]) and all(near(found, center, image) for center, _ in inside[2:])
+    with pytest.raises(hs.SuggestionError):
+        hs.suggest_in_box(image, (0.1, 0.1, 0.11, 0.11), box_around(*inside[1], image))      # a climb region too small to use
+    with pytest.raises(hs.SuggestionError):
+        hs.suggest_in_box(image, route, route)                                               # the hold box is the whole region
+
+
+def test_box_suggestions_through_the_api(env, tmp_path):
+    _, client, _ = env
+    attempt = photo_attempt(env, tmp_path)
+    mid = client.post(f"/api/attempts/{attempt['id']}/hold-maps", json={"name": "Blue", "reference_frame_ms": 0}).json()["id"]
+    hold = (SPOTS[0][0] - 12) / 240, (SPOTS[0][1] - 12) / 600, (SPOTS[0][0] + 12) / 240, (SPOTS[0][1] + 12) / 600
+    result = client.post(f"/api/hold-maps/{mid}/suggestions-in-box", json={"route": [0.05, 0.1, 0.95, 0.95], "hold": hold}).json()
+    assert result["method"] == "box-suggest-v1" and len(result["suggestions"]) == 4 and result["suggestions"][0]["sample"]
+    assert client.get(f"/api/hold-maps/{mid}").json()["holds"] == []                       # nothing is saved until accepted
+    assert client.post(f"/api/hold-maps/{mid}/suggestions-in-box", json={"route": [0.05, 0.1, 1.5, 0.95], "hold": hold}).status_code == 422
+    assert client.post(f"/api/hold-maps/{mid}/suggestions-in-box", json={"route": [0.05, 0.1, 0.06, 0.11], "hold": hold}).status_code == 422
+
+
 # ---- combined wall picture
 
 def parked_climber_frames(base, count=12, parked=9):

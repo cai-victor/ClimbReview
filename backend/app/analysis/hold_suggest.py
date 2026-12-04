@@ -323,6 +323,169 @@ def suggest(image_bgr: np.ndarray, x: float, y: float, tolerance: str = "normal"
             "note": "Suggestions share the tapped hold's color and are roughly hold-shaped. Shade and chalk are allowed for on colored holds. They are not confirmed holds, may include other objects, and can miss holds of mixed color, white, grey or black holds in shadow, or holds much larger or smaller than the one you tapped."}
 
 
+# ---- finding holds from two dragged boxes: the climb's region, then one hold of the climb
+
+BOX_VERSION = "box-suggest-v1"
+BOX_TARGET_PX = 60                   # small holds are enlarged until the dragged hold box is about this many pixels across
+BOX_MAX_UPSCALE = 3.0
+GRABCUT_ITERATIONS = 4
+GRABCUT_PAD = 0.3                    # share of the hold box added on each side as background for separating the hold
+SAMPLE_MIN_SHARE = 0.08              # a separated hold smaller than this share of its box is not trusted; the box's middle is used
+UV_RANGE = 110.0                     # hue-and-saturation plane, lightness divided out, clipped to plus or minus this
+UV_BINS, L_BINS = 44, 6
+LIKELIHOOD = {"strict": 6.0, "normal": 3.0, "loose": 3.0}   # a pixel's color must be this many times more typical of the hold than of the region
+REGION_LIKELIHOOD = {"strict": 2.0, "normal": 2.0, "loose": 0.0}   # a region's median, as a multiple of that
+BOX_SIZE_RANGE = (1 / 25, 8.0)       # other regions are kept within this range of the boxed hold's area
+MIN_ROUTE_PX = 20
+
+
+def _box_px(box: Sequence[float], width: float, height: float) -> tuple[float, float, float, float]:
+    x0, y0, x1, y1 = box
+    return min(x0, x1) * width, min(y0, y1) * height, max(x0, x1) * width, max(y0, y1) * height
+
+
+def _separate_hold(crop: np.ndarray, box: tuple[float, float, float, float]) -> np.ndarray:
+    """The boxed hold's pixels, separated from the wall around it by GrabCut. Falls back to the box's middle."""
+    height, width = crop.shape[:2]
+    x0, y0, x1, y1 = box
+    box_w, box_h = x1 - x0, y1 - y0
+    wx0, wy0 = max(0, int(x0 - GRABCUT_PAD * box_w - 4)), max(0, int(y0 - GRABCUT_PAD * box_h - 4))
+    wx1, wy1 = min(width, int(x1 + GRABCUT_PAD * box_w + 4)), min(height, int(y1 + GRABCUT_PAD * box_h + 4))
+    window = np.ascontiguousarray(crop[wy0:wy1, wx0:wx1])
+    out = np.zeros((height, width), bool)
+    try:
+        state = np.zeros(window.shape[:2], np.uint8)
+        rect = (int(x0 - wx0), int(y0 - wy0), max(2, int(box_w)), max(2, int(box_h)))
+        cv2.grabCut(window, state, rect, np.zeros((1, 65)), np.zeros((1, 65)), GRABCUT_ITERATIONS, cv2.GC_INIT_WITH_RECT)
+        fg = cv2.morphologyEx(((state == cv2.GC_FGD) | (state == cv2.GC_PR_FGD)).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        count, labels, stats, centers = cv2.connectedComponentsWithStats(fg, connectivity=8)
+        if count > 1:
+            cx, cy = (x0 + x1) / 2 - wx0, (y0 + y1) / 2 - wy0
+            best = max(range(1, count), key=lambda i: stats[i, cv2.CC_STAT_AREA] / (1 + np.hypot(centers[i][0] - cx, centers[i][1] - cy) / max(box_w, box_h)))
+            out[wy0:wy1, wx0:wx1] = labels == best
+            out = _fill_holes(out.astype(np.uint8)).astype(bool)
+    except cv2.error:
+        out[:] = False
+    if out.sum() < SAMPLE_MIN_SHARE * box_w * box_h:
+        middle = np.zeros((height, width), np.uint8)
+        cv2.ellipse(middle, (int((x0 + x1) / 2), int((y0 + y1) / 2)), (max(1, int(box_w * 0.3)), max(1, int(box_h * 0.3))), 0, 0, 360, 1, -1)
+        out = middle.astype(bool)
+    return out
+
+
+def _sample_seed(data, sample: np.ndarray, tolerance: str) -> _Seed:
+    lab, lightness, chroma, hue = data
+    usable = sample & (lightness >= DARK)
+    colored = usable & (chroma >= COLORED)
+    if usable.sum() and colored.sum() >= 0.4 * usable.sum():
+        hue_0 = _circular_median(hue[colored])
+        same = colored & (_hue_gap(hue, hue_0) <= np.radians(HUE_TOLERANCES[tolerance]))
+        return _Seed(True, hue_0, float(np.percentile(chroma[same if same.sum() >= 5 else colored], 75)))
+    return _Seed(False, lab=np.median(lab[sample].reshape(-1, 3), axis=0))
+
+
+def _smooth(histogram: np.ndarray, axis: int, sigma: float) -> np.ndarray:
+    radius = int(np.ceil(2.5 * sigma))
+    kernel = np.exp(-0.5 * (np.arange(-radius, radius + 1) / sigma) ** 2)
+    return np.apply_along_axis(lambda line: np.convolve(line, kernel / kernel.sum(), mode="same"), axis, histogram)
+
+
+def _likelihood(data, sample: np.ndarray, colored: bool) -> np.ndarray:
+    """For each pixel, how much more typical its color is of the boxed hold than of the rest of the climb's region.
+
+    Color is hue and saturation with lightness divided out, plus coarse lightness, which is blurred more for colored
+    holds so their shaded parts still count. Learning both colors from this picture lets a pale hold on a white wall,
+    or an orange hold on a red one, be told apart without one fixed threshold.
+    """
+    lab, lightness, chroma, hue = data
+    u = np.clip(((chroma * np.cos(hue) + UV_RANGE) / (2 * UV_RANGE) * UV_BINS).astype(int), 0, UV_BINS - 1)
+    v = np.clip(((chroma * np.sin(hue) + UV_RANGE) / (2 * UV_RANGE) * UV_BINS).astype(int), 0, UV_BINS - 1)
+    level = np.clip((lightness / 100 * L_BINS).astype(int), 0, L_BINS - 1)
+    around = cv2.dilate(sample.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+
+    def histogram(selected: np.ndarray) -> np.ndarray:
+        counts = np.zeros((UV_BINS, UV_BINS, L_BINS), np.float64)
+        np.add.at(counts, (u[selected], v[selected], level[selected]), 1)
+        for axis, sigma in ((0, 1.0), (1, 1.0), (2, 1.5 if colored else 0.7)):
+            counts = _smooth(counts, axis, sigma)
+        return counts / max(counts.sum(), 1.0)
+
+    ratio = histogram(sample) / (histogram(~around) + 1e-5)
+    return ratio[u, v, level]
+
+
+def suggest_in_box(image_bgr: np.ndarray, route: Sequence[float], hold: Sequence[float], tolerance: str = "normal",
+                   existing: Sequence[dict[str, Any]] = ()) -> dict[str, Any]:
+    """Holds colored like the one in the `hold` box, inside the `route` box. Boxes are (x0, y0, x1, y1) as fractions.
+
+    The boxed hold is separated from the wall around it, its colors and the region's other colors are learned from
+    this picture, and regions much more like the hold than the wall are suggested. The boxed hold itself comes first,
+    marked `sample`. Nothing is suggested on an existing mark.
+    """
+    height, width = image_bgr.shape[:2]
+    rx0, ry0, rx1, ry1 = _box_px(route, width, height)
+    rx0, ry0, rx1, ry1 = int(max(0, rx0)), int(max(0, ry0)), int(min(width, np.ceil(rx1))), int(min(height, np.ceil(ry1)))
+    if rx1 - rx0 < MIN_ROUTE_PX or ry1 - ry0 < MIN_ROUTE_PX:
+        raise SuggestionError("The climb's region is too small. Drag a box around the whole climb.")
+    hx0, hy0, hx1, hy1 = _box_px(hold, width, height)
+    hx0, hy0, hx1, hy1 = max(hx0, rx0), max(hy0, ry0), min(hx1, rx1), min(hy1, ry1)
+    if hx1 - hx0 < 3 or hy1 - hy0 < 3:
+        raise SuggestionError("Drag the second box around one hold inside the climb's region.")
+    if (hx1 - hx0) * (hy1 - hy0) > 0.5 * (rx1 - rx0) * (ry1 - ry0):
+        raise SuggestionError("The hold box covers most of the climb's region. Drag it around just one hold.")
+    scale = float(np.clip(BOX_TARGET_PX / max(min(hx1 - hx0, hy1 - hy0), 1.0), 1.0, BOX_MAX_UPSCALE))
+    crop = np.ascontiguousarray(image_bgr[ry0:ry1, rx0:rx1])
+    if scale > 1:
+        crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    to_picture = lambda cx, cy, radius: (float((cx / scale + rx0) / width), float((cy / scale + ry0) / height), float(radius / scale / width))
+    data = _pixels(crop)
+    sample = _separate_hold(crop, ((hx0 - rx0) * scale, (hy0 - ry0) * scale, (hx1 - rx0) * scale, (hy1 - ry0) * scale))
+    seed = _sample_seed(data, sample, tolerance)
+    likely = _likelihood(data, sample, seed.colored)
+    mask = (likely >= LIKELIHOOD[tolerance]).astype(np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    if seed.colored:
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (CREASE_WIDTH, CREASE_WIDTH))
+        mask[cv2.morphologyEx(data[1], cv2.MORPH_BLACKHAT, kernel) > CREASE] = 0
+    _, labels, stats = _regions(mask, seed.colored)
+
+    sample_area = float(sample.sum())
+    low = max(np.pi * (MIN_RADIUS_FRACTION * width * scale) ** 2, BOX_SIZE_RANGE[0] * sample_area)
+    high = min(BOX_SIZE_RANGE[1] * sample_area, 0.5 * crop.shape[0] * crop.shape[1])
+    (sx, sy), s_radius = cv2.minEnclosingCircle(cv2.findNonZero(sample.astype(np.uint8)))
+    x, y, radius = to_picture(sx, sy, s_radius)
+    boxed = {"x": round(x, 5), "y": round(y, 5), "radius": round(float(np.clip(radius, *RADIUS_LIMITS)), 4), "area_px": int(sample_area / scale ** 2),
+             "likelihood": None, "sample": True}
+    found = []
+    for label in range(1, len(stats)):
+        left, top, box_w, box_h, area = (int(v) for v in stats[label])
+        if not low <= area <= high:
+            continue
+        region = labels[top: top + box_h, left: left + box_w] == label
+        if (region & sample[top: top + box_h, left: left + box_w]).sum() > 0.3 * area:
+            continue                  # the boxed hold, already outlined from its separated pixels
+        (cx, cy), r = cv2.minEnclosingCircle(cv2.findNonZero(region.astype(np.uint8)))
+        if area < MIN_FILL * np.pi * max(r, 1.0) ** 2:
+            continue                  # a streak or scattered texture
+        typical = float(np.median(likely[top: top + box_h, left: left + box_w][region]))
+        if typical < REGION_LIKELIHOOD[tolerance] * LIKELIHOOD[tolerance]:
+            continue
+        x, y, radius = to_picture(cx + left, cy + top, r)
+        found.append({"x": round(x, 5), "y": round(y, 5), "radius": round(float(np.clip(radius, *RADIUS_LIMITS)), 4), "area_px": int(area / scale ** 2),
+                      "likelihood": round(min(typical, 999.0), 1), "sample": False})
+    inside = lambda item, other: np.hypot((item["x"] - other["x"]) * width, (item["y"] - other["y"]) * height) <= other["radius"] * width
+    kept: list[dict[str, Any]] = []
+    for item in [boxed, *sorted(found, key=lambda item: -item["area_px"])]:
+        if any(inside(item, hold) for hold in existing) or any(inside(item, other) or inside(other, item) for other in kept):
+            continue
+        kept.append(item)
+    kept = kept[:1] + sorted(kept[1:], key=lambda item: -item["likelihood"])[:MAX_SUGGESTIONS - 1] if kept and kept[0]["sample"] else sorted(kept, key=lambda item: -item["likelihood"])[:MAX_SUGGESTIONS]
+    return {"method": BOX_VERSION, "tolerance": tolerance, "colored": seed.colored, "suggestions": kept,
+            "note": "Outlines are regions inside the climb's box whose color is much more like the hold you boxed than like the rest of the box. "
+                    "They are color matches, not recognized holds: check each one. Holds the same color as the wall, or split by heavy chalk, can be missed."}
+
+
 CLIMBER_MARGIN = cc.TransformLimits(climber_margin_fraction=0.2)
 MIN_CLEAR_SAMPLES = 3
 

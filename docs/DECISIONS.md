@@ -289,3 +289,27 @@ Twelve more points from the same climber, after using the new hold editor and pl
 7. one hand may rest on the wall away from the marked holds (palm, smear or an unmarked hold) while the other hand and at least one foot are on marked holds, and hand moves have no length cap.
 
 The search budget rises to 45,000 and then 60,000 placements for the last three sets. Every step of a loosened sequence lists which normal rules its position or move breaks, and the result names the set used. The UI shows both. Reason: before this, IMG_7859 and IMG_7852 got no sequence. After it, all five complete hold maps get one, both from tracked reach and from a 155, 175 or 190 cm climber; the three maps that already worked still use the normal rules. In set 7, the requirement for one foot on a marked hold was added after a free hand with no feet let the body "hang" from one hand anywhere on the wall. The values in sets 5 to 7 are assumptions, not tuned on labeled sequences.
+
+**D123. Find holds by color from two dragged boxes** (`box-suggest-v1`, 2026-12-04). The user found tap-based color matching still unreliable and asked for a box around the climb, then a box around one hold. "Find holds by color" now works like this:
+- First drag: the climb's region, remembered per map in the browser.
+- Second drag: one hold, separated from the wall around it by GrabCut. A plain click stands for a box one default hold across.
+- Matching: two color histograms are learned from this picture, one from that hold's pixels and one from the rest of the region. The color is hue and saturation with lightness divided out (44×44 bins over ±110), plus 6 lightness bins, blurred more for colored holds.
+- A pixel counts when its color is at least 3 times (strict 6) more typical of the hold than of the region. A region counts when its median is at least twice that (loose: any).
+- Kept regions are 1/25 to 8 times the boxed hold's area. Small holds are enlarged until the hold box is about 60 px (up to 3×).
+- The boxed hold is returned first, marked as the sample.
+- The attempt page's route setup uses the same two drags (`/api/analyses/{run_id}/route-proposal-in-box`), then a click on the start hold. The user was in that setup, not the hold editor, when the first version "did not work in the Mac app".
+- After the proposal, the user asked to click to add a hold the match missed. A click on bare wall adds one, sized at the median of the proposed holds and outlined white, so it is not shown as color-matched or as visited by the climber.
+- The user asked for the sequence replay to play on the clean wall made when marking holds. It now uses the map's wall picture with the climber removed, so the sketch figure is not drawn over the real climber; the video frame is only a fallback. The hold coordinates are unchanged because that picture is built for the map's own reference frame.
+
+Reason: a learned hold-versus-wall contrast replaces fixed hue and saturation thresholds. It handles a pale hold on a white wall, and dark holds on a teal wall, without one threshold for every wall.
+
+On the 71 marks, boxes were simulated at 1.15× the mark's size; marks were grouped by color by eye (an AI-assisted reading of the contact sheet, used only for scoring).
+
+| Walls | Same-color holds found: two boxes / old tap | Outlines on a marked hold: two boxes / old tap | Wrong-color outlines: two boxes / old tap |
+|---|---|---|---|
+| Tuning | 285/426 / 202/426 | 78% / 69% | 35 / 39 |
+| Held back | 62/106 / 60/106 | 91% / 91% | 6 / 14 |
+
+Thresholds were chosen on the tuning walls only. The old tap finder (`suggest`) stays in the API and its tests, but the editor no longer uses it. Known limits:
+- Light blue holds on a white wall are still found less often (46/110).
+- Holds the same color as the wall, and holds split by heavy chalk, can be missed.
