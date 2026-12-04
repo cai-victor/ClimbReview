@@ -1,12 +1,77 @@
 # ClimbReview status
 
-Last updated 2026-12-04 after a final walkthrough of the app. Start with `docs/WALL_GEOMETRY_REPORT.md`, `docs/AUTOMATION_REPORT.md`, `docs/ROUTE_TOOLS_REPORT.md` and `docs/PERFORMANCE_REPORT.md` for the latest work, `docs/FOOTWORK_REPORT.md` for foot tracking, and `docs/MORNING_REPORT.md` for the earlier overnight run.
+Last updated 2026-12-04 after loosening the sequence rules one at a time when nothing fits. Start with `docs/WALL_GEOMETRY_REPORT.md`, `docs/AUTOMATION_REPORT.md`, `docs/ROUTE_TOOLS_REPORT.md` and `docs/PERFORMANCE_REPORT.md` for the latest work, `docs/FOOTWORK_REPORT.md` for foot tracking, and `docs/MORNING_REPORT.md` for the earlier overnight run.
 
 ## Bottom line
 
 The local app, analysis pipeline, two detectors, review flow, exports, evaluation tooling, blind reference labeling, and manual reference-frame hold marking are implemented and tested. An experimental wrist-motion forecast and a camera-compensation study also exist, separately from the default analysis. **The provisional feasibility gate is not met** on the user's phone clips, because of camera motion on earlier handheld recordings and hidden wrists even on the new tripod clips. No independent human labels or user study exist, so **event accuracy is unknown**.
 
-## Final walkthrough (latest, 2026-12-04)
+## Sequence rules loosened one at a time when nothing fits (2026-12-04)
+
+The user reported that most videos got no sequence even though the problems are clearly climbable. `backend/app/analysis/beta.py` is now `candidate-beta-v4`, with a `Rules` object and a ladder of seven looser sets, tried only when the previous set finds nothing (D122):
+1. crossed feet;
+2. both feet starting on one hold;
+3. a foot above the hands;
+4. pull directions ignored;
+5. longer reach and wider positions;
+6. more reach plus campus moves;
+7. one hand resting on the wall away from the marked holds.
+
+Each step of a loosened sequence is tagged with the normal rules it breaks. The Route tab and the Planner show which rules were loosened, and say that such moves are less likely to work as drawn. A free hand is drawn dashed beside the body and listed as "the wall, off the marked holds".
+
+| Hold map | Before (tracked reach / 175 cm) | After |
+|---|---|---|
+| IMG_7768 | ready / ready | unchanged, normal rules |
+| IMG_7547 | ready / ready | unchanged, normal rules |
+| IMG_7850 | ready / ready | unchanged, normal rules |
+| IMG_7852 | none / none | ready: set 6 (tracked) and set 5 (175 cm) |
+| IMG_7859 | none / none | ready: set 7 for both |
+
+The other three maps have no start or finish marked, so they still ask for those marks. With 155 cm and 190 cm climbers, every complete map got sequences.
+
+Timings on the live app:
+- The worst case is about 6 s, for IMG_7859, which needs every set.
+- Maps that fit the normal rules take the same time as before, 0.2 to 7.6 s.
+
+Verification:
+- 354 backend tests pass. They include 9 new or changed tests for:
+  - the order and monotonicity of the ladder;
+  - each rung on a route that needs exactly it;
+  - free-hand states needing a foot.
+- These 3 browser tests pass, using the cached headless shell 1255 through a temporary config: `performance.spec.ts`, `route-tools.spec.ts` and `simple.spec.ts`. The short-climber step in `route-tools.spec.ts` now expects loosened candidates instead of "No sequence".
+- In the in-app browser, IMG_7859's Route tab showed three candidates with the loosened-rules notice and per-move tags, and the sketch drew the free hand. This was an AI-assisted visual check.
+
+Not done:
+- Nobody has climbed these candidates, so the loosened values in sets 5 to 7 are untested assumptions.
+
+## Hold color matching allows for shade and chalk (2026-12-04)
+
+The user reported that "Find holds by color" and "Fit to the hold's color" picked the wrong holds when the tap landed in shadow or on chalk. The old rule took the color of the 7 x 7 pixels under the tap and matched Lab color with lightness at half weight, so shade and chalk changed the color it looked for. The new rule (`color-suggest-v3`, D121) compares colored holds by hue and by saturation with lightness divided out, counts paler same-hue pixels (chalk) as the hold, fills enclosed gaps, takes the hold's color from around a chalky tap, and splits same-colored holds that touch. White, grey and black holds keep the old rule.
+
+**Measured on the user's 71 marked holds** (8 wall pictures; thresholds chosen on 52 holds in 5 pictures, then checked once on 19 holds in 3 pictures). Each hold was tapped three times: at its marked centre, at the darkest pixel, and at the most chalk-like pixel within 0.35 of its marked radius. A tap counts when the fitted circle's centre is inside the mark (1.2 times its radius) and the radius is at most 2.5 times the mark's.
+
+| | old (v2) | new (v3) |
+|---|---|---|
+| Holds right from all three taps, tuning set | 25 of 52 | 45 of 52 |
+| Holds right from all three taps, check set | 4 of 19 | 11 of 19 |
+| Taps right, tuning / check | 110 of 156 / 24 of 57 | 143 of 156 / 39 of 57 |
+| Circle size within 0.6 to 1.6 of a resized mark, tuning / check | 68 of 87 / 21 of 48 | 81 of 87 / 31 of 48 |
+| Find by color: other marks on the same picture found, tuning / check | 714 of 1800 / 136 of 378 | 704 of 1800 / 186 of 378 |
+| Find by color: outlines that land on a mark, tuning / check | 64% / 62% | 56% / 70% |
+
+Marks are the user's approximate circles, many at the default size, and a picture's marks can include more than one color, so these numbers measure agreement with the marks, not accuracy. Outlines on unmarked holds of the same color count against the "land on a mark" share. Most remaining misses are marks that sit beside a hold, holds the same color as the wall behind them, or same-colored holds touching with no visible edge (judged from frames by an AI-assisted look, not human labels).
+
+**Checked in the app:** in the browser version's hold editor on IMG_7768, "Find holds by color" with one click on the shaded underside of an orange hold outlined 6 orange holds. The outlines were discarded; no hold was saved (71 holds before and after).
+
+**Verification:** `pytest` 346 passed, including five new synthetic tests (shaded side of a hold, shaded and lit holds suggested together, tap on a chalk spot, black hold on a red panel, two touching holds). The first three fail on the old code. Playwright `holds.spec.ts` and `route-tools.spec.ts` passed (3 tests), run with the installed headless Chromium 1255 through a temporary config, because `npm ci` in the Mac build left Playwright 1.65.0 expecting build 1254, which is not downloaded. The Mac app and disk image were rebuilt; the build's self-test passed. A tap now takes about 0.05 s to fit and up to 0.2 s to suggest on a 720 x 1280 picture.
+
+## Mac app given the browser version's reviews (2026-12-04)
+
+The Mac app keeps its data in `~/Library/Application Support/ClimbReview`, separately from the browser version's `data/app`, so it opened empty. With the Mac app quit and no job running, its empty database was moved to `backups/` in that folder, the browser version's database was copied in with SQLite's `.backup`, and `data/app/attempts` and `data/app/backups` were copied as APFS clones (no extra disk space). Paths in the database are relative to the data folder, so nothing needed rewriting. `data/app` is unchanged; the two copies are now independent, and edits in one do not appear in the other.
+
+**Checked:** integrity check ok; the reopened Mac app lists the same 18 attempts as the browser version, and for every attempt the events and coaching responses are byte-identical and the video streams (HTTP 206).
+
+## Final walkthrough (2026-12-04)
 
 Every page of the live app was opened on the user's real attempts (library, review and all five tabs, hold editor, planner, labeling page) at desktop and phone widths, after backing up the database to `data/backups/climbreview-20261204-1247-before-final-walkthrough.sqlite`. Nothing in the live data was changed. Judgments about what the video shows are mine from frames (AI-assisted), not human labels.
 

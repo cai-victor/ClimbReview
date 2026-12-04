@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { BetaCandidate, BetaPose, BetaStep, clock, HoldMapSummary } from "./api";
+import { BetaCandidate, BetaPose, BetaRules, BetaStep, clock, HoldMapSummary } from "./api";
 import { PART_COLOR } from "./Player";
 import { reducedMotion } from "./ui";
 
@@ -63,7 +63,7 @@ export function BetaFigure({ map, candidate, position, width, height }: { map: H
       <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label={candidate ? `Sketch of the climber ${position === 0 ? "at the start" : `after move ${position}`}` : "Marked holds"}>
         <defs><marker id="move-head" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="4.5" markerHeight="4.5" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#ffe14a" /></marker></defs>
         {candidate?.steps.map((step, index) => {
-          if (step.from_hold < 0) return null;
+          if (step.from_hold < 0 || step.to_hold < 0) return null;
           const [x1, y1] = point(step.from_hold), [x2, y2] = point(step.to_hold);
           return <line key={index} x1={x1} y1={y1} x2={x2} y2={y2} stroke={step.limb.endsWith("foot") ? PART_COLOR.foot : PART_COLOR.hand} strokeWidth={stroke * 0.8} strokeDasharray={`${stroke * 2} ${stroke * 2}`} opacity={0.5} />;
         })}
@@ -76,7 +76,7 @@ export function BetaFigure({ map, candidate, position, width, height }: { map: H
         {pose && (
           <g data-testid="beta-stick">
             {TORSO.map((pair) => bone(pair, PART_COLOR.center, pair.join()))}
-            {ARM.map((pair) => bone(pair, PART_COLOR.hand, pair.join()))}
+            {ARM.map((pair) => bone(pair, PART_COLOR.hand, pair.join(), placed[`${pair[0].split("_")[0]}_hand`] < 0))}
             {LEG.map((pair) => bone(pair, PART_COLOR.foot, pair.join(), placed[`${pair[0].split("_")[0]}_foot`] < 0))}
             {head && <circle cx={head[0]} cy={head[1]} r={width / 55} fill={PART_COLOR.center} stroke="rgba(0,0,0,.75)" strokeWidth={stroke * 0.7} />}
             {Object.keys(LIMB_SHORT).map((limb) => {
@@ -92,7 +92,7 @@ export function BetaFigure({ map, candidate, position, width, height }: { map: H
             })}
           </g>
         )}
-        {moving && moving.from_hold >= 0 && (() => {
+        {moving && moving.from_hold >= 0 && moving.to_hold >= 0 && (() => {
           const [x1, y1] = point(moving.from_hold), [x2, y2] = point(moving.to_hold);
           return <g data-testid="beta-move"><line x1={x1} y1={y1} x2={x2} y2={y2} stroke="rgba(0,0,0,.8)" strokeWidth={stroke * 2.6} /><line x1={x1} y1={y1} x2={x2} y2={y2} stroke="#ffe14a" strokeWidth={stroke * 1.3} markerEnd="url(#move-head)" /></g>;
         })()}
@@ -100,6 +100,19 @@ export function BetaFigure({ map, candidate, position, width, height }: { map: H
     </div>
   );
 }
+
+/** Says when the normal rules found nothing and which ones were loosened, in order, to find these candidates. */
+export function RulesNote({ rules, testid }: { rules?: BetaRules; testid: string }) {
+  if (!rules || rules.level === 0) return null;
+  return (
+    <p className="notice-text small-text" role="note" data-testid={`${testid}-rules`}>
+      No sequence fit every normal rule, so the rules were loosened one at a time until one did: {rules.relaxed_labels.join("; ")}.
+      Moves marked "loosened" break a normal rule. They are less likely to work as drawn, so treat them as rough ideas.
+    </p>
+  );
+}
+
+const placeName = (index: number) => (index < 0 ? "the wall, off the marked holds" : holdName(index));
 
 function stepTags(step: BetaStep): string[] {
   const tags: string[] = [];
@@ -142,16 +155,19 @@ export function CandidateDetail({ candidate, position, onPosition, length, testi
       </div>
       <ol className="phase-list" start={0} data-testid={`${testid}-steps`}>
         <li><button className={`link ${position === 0 ? "strong" : ""}`} aria-current={position === 0 ? "step" : undefined} onClick={() => { setPlaying(false); onPosition(0); }}>Start</button>{" "}
-          <span className="muted small-text">{starts.map(([limb, hold]) => `${LIMB_SHORT[limb]} ${hold < 0 ? (never.includes(limb) ? "off the marks" : "on the ground") : holdName(hold)}`).join(", ")}</span></li>
+          <span className="muted small-text">{starts.map(([limb, hold]) => `${LIMB_SHORT[limb]} ${hold < 0 ? (never.includes(limb) ? "off the marks" : "on the ground") : holdName(hold)}`).join(", ")}</span>
+          {(candidate.start_relaxed ?? []).length > 0 && <span className="notice-text small-text"> Loosened: {(candidate.start_relaxed ?? []).map((key) => candidate.relaxed_names?.[key] ?? key).join(", ")}.</span>}</li>
         {candidate.steps.map((item, index) => {
           const tags = stepTags(item);
           return (
             <li key={index}><button className={`link ${index + 1 === position ? "strong" : ""}`} aria-current={index + 1 === position ? "step" : undefined} onClick={() => { setPlaying(false); onPosition(index + 1); }}>
-              <span className="limb-dot" style={{ background: item.limb.endsWith("foot") ? PART_COLOR.foot : PART_COLOR.hand }} />{LIMB_NAME[item.limb]} to {holdName(item.to_hold)}</button>{" "}
-              <span className="muted small-text">{item.from_hold < 0 ? "first placement" : length(item.distance_L)}{tags.length ? `, ${tags.join(", ")}` : ""}</span></li>
+              <span className="limb-dot" style={{ background: item.limb.endsWith("foot") ? PART_COLOR.foot : PART_COLOR.hand }} />{LIMB_NAME[item.limb]} to {placeName(item.to_hold)}</button>{" "}
+              <span className="muted small-text">{[item.from_hold < 0 && item.limb.endsWith("foot") ? "first placement" : item.from_hold < 0 || item.to_hold < 0 ? "" : length(item.distance_L), ...tags].filter(Boolean).join(", ")}</span>
+              {(item.relaxed ?? []).length > 0 && <span className="notice-text small-text" data-testid={`${testid}-loosened`}> Loosened: {(item.relaxed ?? []).map((key) => candidate.relaxed_names?.[key] ?? key).join(", ")}.</span>}</li>
           );
         })}
       </ol>
+      {candidate.steps.some((step) => step.limb.endsWith("hand") && step.to_hold < 0) && <p className="muted small-text">"The wall, off the marked holds" means that hand palms the wall or a volume, smears, or uses a hold you did not mark. The sketch draws it low beside the body; its real place is up to you.</p>}
       {never.length > 0 && <p className="muted small-text">{never.map((limb) => LIMB_NAME[limb]).join(" and ")} never goes to a marked hold in this sequence. On the wall it would smear, flag, or use a hold you did not mark.</p>}
     </div>
   );

@@ -4,7 +4,7 @@ import { Glance, holdApi, ObservedRoute, ProposedHold, RoleProposal, RoutePropos
 import { Attempt, BetaResult, Coaching, CoachingCard, clock, ComparisonResult, Feedback, performanceApi, Placement, PlacementReview, api } from "./api";
 
 export const LIMB_WORD: Record<string, string> = { left_foot: "Left foot", right_foot: "Right foot", left_hand: "Left hand", right_hand: "Right hand", left_wrist: "Left hand", right_wrist: "Right hand" };
-import { BetaFigure, CandidateDetail } from "./BetaView";
+import { BetaFigure, CandidateDetail, RulesNote } from "./BetaView";
 import { OutcomeField } from "./Details";
 export { BetaFigure };
 export const holdName = (index: number) => `H${index + 1}`;
@@ -193,7 +193,7 @@ export function BetaPanel({ attempt, runId, reloadKey, onFeedback }: { attempt: 
   return (
     <section className="card" data-testid="beta-panel" aria-label="Alternative beta">
       <h2>Other sequences to test</h2>
-      <p className="muted small-text">Built from the holds marked on this route and your tracked reach, with rules against impossible positions such as crossed feet or a foot above both hands. Each is an option to try on the wall, not a ranking. Press Play to watch a sketch climb it.</p>
+      <p className="muted small-text">Built from the holds marked on this route and your tracked reach, with rules against unlikely positions such as crossed feet or a foot above both hands. When no sequence fits those rules, they are loosened one at a time. Each is an option to try on the wall, not a ranking. Press Play to watch a sketch climb it.</p>
       {result.status === "no_map" && <RouteSetup runId={runId} attemptId={attempt.id} onDone={() => { void load(); onFeedback(); }} />}
       {result.hold_map && result.status === "setup_needed" && <FillRoles runId={runId} mapId={result.hold_map.id} onDone={() => { void load(); onFeedback(); }} />}
       {result.status !== "ready" && (
@@ -208,6 +208,7 @@ export function BetaPanel({ attempt, runId, reloadKey, onFeedback }: { attempt: 
           <div className="row tight" role="group" aria-label="Sequence shown">
             {result.candidates.map((item, index) => <button key={item.id} aria-pressed={index === active} className="button small" data-testid="beta-candidate" onClick={() => { setActive(index); setStep(0); }}>{item.label}</button>)}
           </div>
+          <RulesNote rules={result.rules} testid="beta" />
           <CandidateDetail candidate={candidate} position={Math.min(step, candidate.steps.length)} onPosition={setStep} length={(value) => `${value.toFixed(2)} torso lengths`} testid="beta" />
           <DecisionBar key={candidate.id} feedback={candidate.feedback} onChange={save} testid="beta" />
         </>

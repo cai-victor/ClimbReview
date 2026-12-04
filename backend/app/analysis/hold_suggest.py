@@ -3,9 +3,18 @@
 This is color grouping, not hold recognition. It cannot tell a hold from tape, a tag, or
 clothing of the same color, and it cannot see which route a hold belongs to. Every
 suggestion needs the user's confirmation before it becomes a marked hold.
+
+Colored holds are compared by hue and saturation with lightness divided out, so the shaded
+underside of a hold matches its lit top, and paler pixels of the same hue (chalk) still count
+as the hold. A tap that lands on a pale chalk spot takes its color from the nearest clearly
+colored pixels around it. Because shade no longer separates neighboring holds, same-colored
+holds that touch are separated by their shape (a narrow neck) or a thin dark line between them.
+White, grey and black holds have no reliable hue, so they are compared by Lab color with
+lightness, as before.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Sequence
 
 import cv2
@@ -13,14 +22,26 @@ import numpy as np
 
 from . import camera_compensation as cc
 
-SUGGEST_VERSION = "color-suggest-v2"
-TOLERANCES = {"strict": 12.0, "normal": 17.0, "loose": 23.0}   # Lab color distance; lightness counts half
-HUE_SHARE = 0.75                     # the color part alone (without lightness) must be within this share of the tolerance, so orange does not spread into red
+SUGGEST_VERSION = "color-suggest-v3"
+TOLERANCES = {"strict": 12.0, "normal": 17.0, "loose": 23.0}   # for white, grey and black holds: Lab color distance; lightness counts half
+HUE_TOLERANCES = {"strict": 8.0, "normal": 12.0, "loose": 17.0}   # for colored holds: degrees of hue
+HUE_SHARE = 0.75                     # neutral holds: the color part alone must be within this share of the tolerance
 MEAN_SHARE = 0.7                     # a region's average color must be this close to the tapped color
+CHROMA_RANGE = (0.3, 2.5)            # a pixel's saturation as a share of the hold's: lower is chalk on the hold, higher is still the same paint
+MEAN_CHROMA_RANGE = {"strict": (0.7, 1.4), "normal": (0.55, 1.8), "loose": (0.45, 2.2)}   # a region's median saturation, as a share of the tapped hold's
+COLORED = 20.0                       # saturation (lightness divided out) above which a hue is trusted
+DARK = 10.0                          # Lab lightness below which a pixel's hue is noise
+PALE = 60.0                          # Lab lightness: a colorless tap this pale may be chalk, and borrows the color around it
+MIN_CORE_PX = 4.0                    # a core must be at least this many pixels from the region's edge
+NECK = 0.55                          # a core joined to a deeper one by a neck narrower than this share of its own depth is a separate hold
+CREASE = 8.0                         # Lab lightness: a thin line this much darker than both sides is the gap between two touching holds
+CREASE_WIDTH = 7                     # pixels: the widest such line; a shadow's edge is a step, not a line, and is not cut
 MIN_FILL = 0.15                      # a hold fills its enclosing circle; streaks and wall texture do not
 SIZE_RANGE = (1 / 30, 12.0)          # other regions are kept only within this range of the tapped region's area
 LIGHTNESS_WEIGHT = 0.5
 SEED_HALF_PATCH_PX = 3
+SEED_SEARCH_FRACTION = 0.03          # of image width: how far around a tap to look for the hold's color and full saturation
+SEED_NEAREST = 30                    # colored pixels used for that color
 MIN_RADIUS_FRACTION = 0.006          # of image width; smaller specks are ignored
 MAX_AREA_FRACTION = 0.04             # a larger same-colored region is wall or a panel, not a hold
 RADIUS_LIMITS = (0.012, 0.15)        # of image width
@@ -33,27 +54,212 @@ class SuggestionError(ValueError):
     """The tap cannot be used; the message says what to do."""
 
 
-def _color_regions(image_bgr: np.ndarray, px: int, py: int, tolerance: str):
-    """Connected regions colored like the pixel at (px, py): (labels, stats, Lab image, tapped color)."""
+@dataclass
+class _Seed:
+    colored: bool
+    hue: float = 0.0          # radians
+    chroma: float = 0.0       # saturation with lightness divided out
+    lab: np.ndarray | None = None
+
+
+def _pixels(image_bgr: np.ndarray):
+    """Lab, plus hue and saturation with lightness divided out: in Lab, a shadow scales L+16, a and b together."""
     lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-    patch = lab[max(0, py - SEED_HALF_PATCH_PX): py + SEED_HALF_PATCH_PX + 1, max(0, px - SEED_HALF_PATCH_PX): px + SEED_HALF_PATCH_PX + 1]
-    seed = np.median(patch.reshape(-1, 3), axis=0)
-    difference = lab - seed
-    difference[..., 0] *= LIGHTNESS_WEIGHT
-    limit = TOLERANCES[tolerance]
-    mask = ((np.linalg.norm(difference, axis=2) < limit) & (np.linalg.norm(difference[..., 1:], axis=2) < HUE_SHARE * limit)).astype(np.uint8)
+    lightness = lab[..., 0] * (100 / 255)
+    scale = 100 / (lightness + 16)
+    u, v = (lab[..., 1] - 128) * scale, (lab[..., 2] - 128) * scale
+    return lab, lightness, np.hypot(u, v), np.arctan2(v, u)
+
+
+def _hue_gap(hue: np.ndarray, reference: float) -> np.ndarray:
+    return np.abs(np.angle(np.exp(1j * (hue - reference))))
+
+
+def _circular_median(hue: np.ndarray) -> float:
+    mean = float(np.angle(np.exp(1j * hue).mean()))
+    return float(mean + np.median(np.angle(np.exp(1j * (hue - mean)))))
+
+
+def _colored_seed(lightness, chroma, hue, xs, ys, px, py, tolerance, around: tuple[np.ndarray, np.ndarray] | None = None) -> _Seed | None:
+    """The hold's own hue, from colored pixels nearest the tap, and its full saturation; None when there are none.
+
+    Chalk pales a hold without changing its hue, so the saturation is taken from the stronger same-hue pixels in
+    `around` (the area searched near the tap), not only from the pixels under the tap.
+    """
+    near = np.hypot(xs - px, ys - py)
+    usable = (chroma[ys, xs] >= COLORED) & (lightness[ys, xs] >= DARK)
+    if not usable.any():
+        return None
+    order = np.argsort(np.where(usable, near, np.inf))[:SEED_NEAREST]
+    order = order[usable[order]]
+    hue_0 = _circular_median(hue[ys[order], xs[order]])
+    pool_xs, pool_ys = around if around is not None else (xs, ys)
+    same = (chroma[pool_ys, pool_xs] >= COLORED) & (lightness[pool_ys, pool_xs] >= DARK) & (_hue_gap(hue[pool_ys, pool_xs], hue_0) <= np.radians(HUE_TOLERANCES[tolerance]))
+    pool = chroma[pool_ys[same], pool_xs[same]] if same.sum() >= 5 else chroma[ys[order], xs[order]]
+    return _Seed(True, hue_0, float(np.percentile(pool, 75)))
+
+
+def _mask(image_bgr: np.ndarray, seed: _Seed, lab, lightness, chroma, hue, tolerance: str) -> np.ndarray:
+    if seed.colored:
+        mask = ((_hue_gap(hue, seed.hue) <= np.radians(HUE_TOLERANCES[tolerance]))
+                & (chroma >= CHROMA_RANGE[0] * seed.chroma) & (chroma <= CHROMA_RANGE[1] * seed.chroma)
+                & (chroma >= 0.6 * COLORED) & (lightness >= DARK * 0.5))
+    else:
+        difference = lab - seed.lab
+        difference[..., 0] *= LIGHTNESS_WEIGHT
+        limit = TOLERANCES[tolerance]
+        mask = (np.linalg.norm(difference, axis=2) < limit) & (np.linalg.norm(difference[..., 1:], axis=2) < HUE_SHARE * limit)
+    mask = mask.astype(np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
-    _, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-    return labels, stats, lab, seed
+    if seed.colored:
+        # Shade no longer separates holds, so cut along the thin dark line where two same-colored holds touch.
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (CREASE_WIDTH, CREASE_WIDTH))
+        mask[cv2.morphologyEx(lightness, cv2.MORPH_BLACKHAT, kernel) > CREASE] = 0
+    return mask
+
+
+def _fill_holes(mask: np.ndarray) -> np.ndarray:
+    """Fill enclosed gaps (chalk, a bolt hole, a glint) inside each region, when the gap is smaller than the region around it."""
+    count, holes, stats, _ = cv2.connectedComponentsWithStats((mask == 0).astype(np.uint8), connectivity=4)
+    if count <= 2:
+        return mask
+    _, regions, region_stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    height, width = mask.shape
+    filled = mask.copy()
+    for hole in range(1, count):
+        left, top, box_w, box_h, area = (int(v) for v in stats[hole])
+        if left == 0 or top == 0 or left + box_w >= width or top + box_h >= height:
+            continue                    # open to the picture's edge, so it is background, not a gap
+        y0, y1, x0, x1 = max(0, top - 1), min(height, top + box_h + 1), max(0, left - 1), min(width, left + box_w + 1)
+        inside = holes[y0:y1, x0:x1] == hole
+        border = cv2.dilate(inside.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool) & ~inside
+        around = regions[y0:y1, x0:x1][border]
+        around = around[around > 0]
+        if around.size == 0 or (around != around[0]).any():
+            continue                    # touches more than one region: a gap between holds, not inside one
+        if area <= region_stats[around[0], cv2.CC_STAT_AREA]:
+            filled[y0:y1, x0:x1][inside] = 1
+    return filled
+
+
+def _split_necks(mask: np.ndarray) -> np.ndarray:
+    """Separate same-colored holds that touch: two deep cores joined by a narrow neck are cut apart at the neck.
+
+    Depth is the distance to the region's edge. A core is kept as its own hold when the neck to any deeper core is
+    narrower than NECK times its own depth, so a small hold touching a big one is separated too.
+    """
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    out = mask.copy()
+    for label in range(1, count):
+        left, top, box_w, box_h, area = (int(v) for v in stats[label])
+        if area < 200:
+            continue
+        region = (labels[top: top + box_h, left: left + box_w] == label).astype(np.uint8)
+        depth = cv2.distanceTransform(np.pad(region, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+        peaks = (depth >= MIN_CORE_PX) & (depth >= cv2.dilate(depth, np.ones((5, 5), np.uint8)))
+        ys, xs = np.nonzero(peaks)
+        if len(ys) < 2:
+            continue
+        markers = np.zeros(depth.shape, np.int32)
+        for y, x in sorted(zip(ys, xs), key=lambda p: -depth[p]):
+            if markers[y, x]:
+                continue
+            _, core = cv2.connectedComponents((depth >= NECK * depth[y, x]).astype(np.uint8), connectivity=8)
+            reach = core == core[y, x]
+            if (markers[reach] > 0).any():
+                continue                  # joined to a deeper core by a wide enough neck: the same hold
+            markers[(depth >= max(NECK * depth[y, x], depth[y, x] - 2)) & reach] = markers.max() + 1
+        if markers.max() < 2:
+            continue
+        # Each pixel of the region goes to its nearest core; the line where two cores' pixels meet is cut.
+        _, nearest = cv2.distanceTransformWithLabels((markers == 0).astype(np.uint8), cv2.DIST_L2, 3, labelType=cv2.DIST_LABEL_PIXEL)
+        ys, xs = np.nonzero(markers)
+        lookup = np.zeros(int(nearest.max()) + 1, np.int32)
+        lookup[nearest[ys, xs]] = markers[ys, xs]
+        owner = np.where(region == 1, lookup[nearest], 0)
+        seam = np.zeros(region.shape, bool)
+        seam[:, 1:] |= (owner[:, 1:] != owner[:, :-1]) & (owner[:, 1:] > 0) & (owner[:, :-1] > 0)
+        seam[1:, :] |= (owner[1:, :] != owner[:-1, :]) & (owner[1:, :] > 0) & (owner[:-1, :] > 0)
+        out[top: top + box_h, left: left + box_w][seam] = 0
+    return out
+
+
+def _regions(mask: np.ndarray, colored: bool):
+    mask = _fill_holes(mask)
+    if colored:
+        mask = _split_necks(mask)        # shade no longer separates touching holds, so their shape has to
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=4 if colored else 8)
+    return count, labels, stats
+
+
+def _nearest_label(labels: np.ndarray, px: int, py: int, reach: int) -> int:
+    """The region under the tap, or the nearest one within reach (a tap on a chalk spot or a glint)."""
+    if labels[py, px]:
+        return int(labels[py, px])
+    height, width = labels.shape
+    y0, y1, x0, x1 = max(0, py - reach), min(height, py + reach + 1), max(0, px - reach), min(width, px + reach + 1)
+    ys, xs = np.nonzero(labels[y0:y1, x0:x1])
+    if ys.size == 0:
+        return 0
+    distance = np.hypot(xs + x0 - px, ys + y0 - py)
+    best = int(np.argmin(distance))
+    return int(labels[ys[best] + y0, xs[best] + x0]) if distance[best] <= reach else 0
+
+
+def _color_regions(image_bgr: np.ndarray, px: int, py: int, tolerance: str):
+    """Regions colored like the tapped hold: (labels, stats, tapped label, seed, pixel data)."""
+    height, width = image_bgr.shape[:2]
+    data = _pixels(image_bgr)
+    lab, lightness, chroma, hue = data
+    reach = max(4, int(round(SEED_SEARCH_FRACTION * width)))
+    max_area = MAX_AREA_FRACTION * width * height
+    ys, xs = np.mgrid[max(0, py - reach): min(height, py + reach + 1), max(0, px - reach): min(width, px + reach + 1)]
+    inside = np.hypot(xs - px, ys - py) <= reach
+    xs, ys = xs[inside], ys[inside]
+    patch = np.hypot(xs - px, ys - py) <= SEED_HALF_PATCH_PX
+    tap_colored = np.median(chroma[ys[patch], xs[patch]]) >= COLORED and np.median(lightness[ys[patch], xs[patch]]) >= DARK
+    neutral = _Seed(False, lab=np.median(lab[ys[patch], xs[patch]].reshape(-1, 3), axis=0))
+    colored = _colored_seed(lightness, chroma, hue, xs[patch], ys[patch], px, py, tolerance, (xs, ys)) if tap_colored else None
+    tap_lightness = float(np.median(lightness[ys[patch], xs[patch]]))
+    if colored is None and tap_lightness >= PALE:
+        # The tap is pale and colorless: chalk on a colored hold, or a white hold.
+        candidate = _colored_seed(lightness, chroma, hue, xs, ys, px, py, tolerance)
+        if candidate is not None:
+            count, labels, stats = _regions(_mask(image_bgr, candidate, *data, tolerance), True)
+            label = _nearest_label(labels, px, py, max(2, reach // 2))
+            if label and stats[label, cv2.CC_STAT_AREA] <= max_area:
+                return labels, stats, label, candidate, data
+    seed = colored or neutral
+    count, labels, stats = _regions(_mask(image_bgr, seed, *data, tolerance), seed.colored)
+    return labels, stats, _nearest_label(labels, px, py, max(2, reach // 2)), seed, data
+
+
+def _close_in_color(seed: _Seed, data, region: np.ndarray, top: int, left: int, box_h: int, box_w: int, tolerance: str,
+                    reference_chroma: float) -> tuple[bool, float]:
+    """Whether a region's typical color matches the tapped hold's, and how far it is (degrees of hue, or Lab distance).
+
+    For colored holds the saturation is compared with the tapped hold as a whole, not with the tapped pixels,
+    because deep shade reads as more saturated than the lit part of the same hold.
+    """
+    lab, lightness, chroma, hue = data
+    window = (slice(top, top + box_h), slice(left, left + box_w))
+    if seed.colored:
+        gap = float(np.degrees(_hue_gap(np.array(_circular_median(hue[window][region])), seed.hue)))
+        ratio = float(np.median(chroma[window][region])) / max(reference_chroma, 1e-6)
+        low, high = MEAN_CHROMA_RANGE[tolerance]
+        return gap <= MEAN_SHARE * HUE_TOLERANCES[tolerance] and low <= ratio <= high, gap
+    mean = lab[window][region].mean(axis=0) - seed.lab
+    mean[0] *= LIGHTNESS_WEIGHT
+    distance = float(np.linalg.norm(mean))
+    return distance <= MEAN_SHARE * TOLERANCES[tolerance], distance
 
 
 def fit_region(image_bgr: np.ndarray, x: float, y: float, tolerance: str = "normal") -> dict[str, Any]:
     """The circle around the one region colored like the tapped point, for sizing a mark the climber already placed."""
     height, width = image_bgr.shape[:2]
     px, py = int(round(x * (width - 1))), int(round(y * (height - 1)))
-    labels, stats, _, _ = _color_regions(image_bgr, px, py, tolerance)
-    tapped = labels[py, px]
+    labels, stats, tapped, _, _ = _color_regions(image_bgr, px, py, tolerance)
     if not tapped:
         raise SuggestionError("No evenly colored region was found under this mark. Set its size by dragging the handle on its edge.")
     if stats[tapped, cv2.CC_STAT_AREA] > MAX_AREA_FRACTION * width * height:
@@ -66,7 +272,7 @@ def fit_region(image_bgr: np.ndarray, x: float, y: float, tolerance: str = "norm
 
 def suggest(image_bgr: np.ndarray, x: float, y: float, tolerance: str = "normal",
             existing: Sequence[dict[str, Any]] = ()) -> dict[str, Any]:
-    """Regions colored like the tapped point. Coordinates are normalized; radius is a fraction of width.
+    """Regions colored like the tapped hold. Coordinates are normalized; radius is a fraction of width.
 
     Deliberately cautious: a region is suggested only when its color is close to the tapped one, it is compact like a
     hold, it does not touch the edge of the picture, and it is not far larger or smaller than the tapped region.
@@ -74,20 +280,23 @@ def suggest(image_bgr: np.ndarray, x: float, y: float, tolerance: str = "normal"
     """
     height, width = image_bgr.shape[:2]
     px, py = int(round(x * (width - 1))), int(round(y * (height - 1)))
-    labels, stats, lab, seed = _color_regions(image_bgr, px, py, tolerance)
+    labels, stats, tapped, seed, data = _color_regions(image_bgr, px, py, tolerance)
     max_area = MAX_AREA_FRACTION * width * height
-    tapped = labels[py, px]
     if tapped and stats[tapped, cv2.CC_STAT_AREA] > max_area:
         raise SuggestionError("That color covers a large part of the picture, so it looks like wall. A hold or volume the same color as the wall behind it cannot be found by color: add it by hand, or try the strict setting.")
     min_area = np.pi * (MIN_RADIUS_FRACTION * width) ** 2
     low, high = min_area, max_area
+    reference_chroma = seed.chroma
+    if tapped and seed.colored:
+        left, top, box_w, box_h, _ = (int(v) for v in stats[tapped])
+        reference_chroma = float(np.median(data[2][top: top + box_h, left: left + box_w][labels[top: top + box_h, left: left + box_w] == tapped]))
     if tapped and stats[tapped, cv2.CC_STAT_AREA] >= min_area:
         reference = float(stats[tapped, cv2.CC_STAT_AREA])
         low, high = max(low, SIZE_RANGE[0] * reference), min(high, SIZE_RANGE[1] * reference)
     found = []
     for label in range(1, len(stats)):
         left, top, box_w, box_h, area = (int(v) for v in stats[label])
-        if not low <= area <= high:
+        if label != tapped and not low <= area <= high:
             continue
         if label != tapped and (left == 0 or top == 0 or left + box_w >= width or top + box_h >= height):
             continue          # runs off the picture, so it is more likely floor, wall, or a mat than a hold
@@ -96,10 +305,8 @@ def suggest(image_bgr: np.ndarray, x: float, y: float, tolerance: str = "normal"
         cx, cy = cx + left, cy + top
         if label != tapped and area < MIN_FILL * np.pi * max(radius, 1.0) ** 2:
             continue          # a streak or scattered texture
-        mean = lab[top: top + box_h, left: left + box_w][region].mean(axis=0) - seed
-        mean[0] *= LIGHTNESS_WEIGHT
-        distance = float(np.linalg.norm(mean))
-        if label != tapped and distance > MEAN_SHARE * TOLERANCES[tolerance]:
+        close, distance = _close_in_color(seed, data, region, top, left, box_h, box_w, tolerance, reference_chroma)
+        if label != tapped and not close:
             continue
         found.append({"x": round(float(cx / width), 5), "y": round(float(cy / height), 5), "radius": round(float(np.clip(radius / width, *RADIUS_LIMITS)), 4),
                       "area_px": area, "color_distance": round(distance, 2)})
@@ -113,7 +320,7 @@ def suggest(image_bgr: np.ndarray, x: float, y: float, tolerance: str = "normal"
     kept.sort(key=lambda item: -item["y"])
     b, g, r = (int(v) for v in np.median(image_bgr[max(0, py - 3): py + 4, max(0, px - 3): px + 4].reshape(-1, 3), axis=0))
     return {"method": SUGGEST_VERSION, "tolerance": tolerance, "seed_color": f"#{r:02x}{g:02x}{b:02x}", "suggestions": kept,
-            "note": "Suggestions share the tapped color and are roughly hold-shaped. They are not confirmed holds, may include other objects, and can miss holds in shadow, of mixed color, or much larger or smaller than the one you tapped."}
+            "note": "Suggestions share the tapped hold's color and are roughly hold-shaped. Shade and chalk are allowed for on colored holds. They are not confirmed holds, may include other objects, and can miss holds of mixed color, white, grey or black holds in shadow, or holds much larger or smaller than the one you tapped."}
 
 
 CLIMBER_MARGIN = cc.TransformLimits(climber_margin_fraction=0.2)

@@ -178,11 +178,14 @@ test("photo: suggest holds by color, confirm, set scale, and plan with height an
   await expect(page.getByTestId("perspective-note")).toHaveAttribute("data-applied", "no");
   await expect(page.getByTestId("perspective-note")).toContainText("Too few bolt holes");
 
-  // A much shorter climber gets a different, honest answer for the same marks.
+  // The normal rules allow the 170 cm climber a sequence, so nothing is loosened.
+  await expect(page.getByTestId("plan-rules")).toHaveCount(0);
+  // A much shorter climber only gets sequences once rules are loosened, and is told so, with the moves that break a rule tagged.
   await page.getByTestId("body-height").fill("120");
   await page.getByTestId("body-wingspan").fill("110");
   await page.getByTestId("run-plan").click();
-  await expect(page.getByTestId("plan-needs")).toContainText("No sequence");
+  await expect(page.getByTestId("plan-rules")).toContainText("loosened one at a time");
+  await expect(page.getByTestId("plan-loosened").first()).toContainText("Loosened:");
 
   await page.setViewportSize({ width: 390, height: 800 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);

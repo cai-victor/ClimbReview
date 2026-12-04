@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, Attempt, holdApi, HoldMap, PlanResult } from "./api";
-import { BetaFigure, CandidateDetail } from "./BetaView";
+import { BetaFigure, CandidateDetail, RulesNote } from "./BetaView";
 import { PerspectiveNote } from "./Performance";
 
 const STORE = "climbreview.body";
@@ -121,6 +121,7 @@ export function Planner({ attemptId }: { attemptId: string }) {
                 <div className="row tight" role="group" aria-label="Sequence shown">
                   {result.candidates.map((item, index) => <button key={item.id} aria-pressed={index === active} className="button small" data-testid="plan-candidate" onClick={() => { setActive(index); setStep(0); }}>{item.label}</button>)}
                 </div>
+                <RulesNote rules={result.rules} testid="plan" />
                 <CandidateDetail candidate={candidate} position={Math.min(step, candidate.steps.length)} onPosition={setStep} length={(value) => showLength(value * torso, body.unit)} testid="plan" />
                 <PerspectiveNote perspective={result.perspective} />
                 <details open><summary>Assumptions</summary><ul className="plain-list small-text">{(result.assumptions ?? []).map((text) => <li key={text}>{text}</li>)}</ul></details>

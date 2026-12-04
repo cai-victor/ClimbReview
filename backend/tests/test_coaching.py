@@ -475,7 +475,7 @@ def placements(candidate):
 def test_no_candidate_crosses_the_feet_or_takes_a_step_longer_than_a_leg():
     holds = ladder()
     result = beta.candidate_sequences(holds, W, H, L, BODY)
-    assert result["status"] == "ready" and result["method"] == "candidate-beta-v3"
+    assert result["status"] == "ready" and result["method"] == "candidate-beta-v4" and result["rules"]["level"] == 0
     points = beta.hold_points(holds, W, H, L)
     for candidate in result["candidates"]:
         for state in placements(candidate):
@@ -533,7 +533,86 @@ def test_a_blocked_route_says_how_far_the_search_got():
              hold(0.5, 0.56, use="hand", hid="f"), hold(0.5, 0.05, role="finish", use="hand", hid="h")]
     result = beta.candidate_sequences(holds, W, H, L, BODY)
     assert result["status"] == "no_candidate" and result["stuck"]["hands_reached"] and not result["stuck"]["search_limit_reached"]
-    assert "got the hands as far as H" in result["note"] and "does not mean the problem is impossible" in result["note"]
+    assert "got the hands only as far as H" in result["note"] and "does not mean the problem is impossible" in result["note"]
+    assert result["rules"]["key"] == beta.RULE_LADDER[-1].key       # every looser rule set was tried before giving up
+
+
+def test_rules_are_loosened_in_order_and_each_set_keeps_the_ones_before():
+    keys = [rules.key for rules in beta.RULE_LADDER]
+    assert keys == ["strict", "crossed_feet", "shared_foothold", "foot_above_hands", "no_pull_direction", "looser_body", "loosest", "free_hand"]
+    for tighter, looser in zip(beta.RULE_LADDER, beta.RULE_LADDER[1:]):
+        assert looser.foot_cross_L >= tighter.foot_cross_L and looser.hand_cross_L >= tighter.hand_cross_L and looser.floor_L <= tighter.floor_L
+        assert looser.feet_share_start >= tighter.feet_share_start and looser.foot_above_hands >= tighter.foot_above_hands
+        assert looser.use_pulls <= tighter.use_pulls and looser.hands_need_a_foot <= tighter.hands_need_a_foot
+        assert looser.foot_move_of_leg >= tighter.foot_move_of_leg and looser.hand_move_of_arm >= tighter.hand_move_of_arm
+        assert looser.min_leg_fold_of_leg <= tighter.min_leg_fold_of_leg and looser.hips_below_feet_L >= tighter.hips_below_feet_L
+        assert looser.free_hand >= tighter.free_hand
+
+
+def test_a_route_that_fits_the_normal_rules_is_not_loosened():
+    result = beta.candidate_sequences(ladder(), W, H, L, BODY)
+    assert result["rules"] == {"key": "strict", "level": 0, "relaxed": [], "relaxed_labels": []}
+    assert all(not c["start_relaxed"] and all(not s["relaxed"] for s in c["steps"]) for c in result["candidates"])
+    assert not any(a.startswith("No sequence kept every normal rule") for a in result["assumptions"])
+
+
+def test_crossed_start_feet_are_allowed_only_after_the_normal_rules_fail():
+    holds = ladder()
+    holds[2].update(role="start", start_limb="right_foot")      # the right foot starts left of the left foot
+    holds[5].update(role="start", start_limb="left_foot")
+    result = beta.candidate_sequences(holds, W, H, L, BODY)
+    assert result["status"] == "ready" and result["rules"]["key"] == "crossed_feet" and result["rules"]["relaxed"] == ["crossed_feet"]
+    assert all("crossed_feet" in c["start_relaxed"] for c in result["candidates"])
+    assert result["assumptions"][0].startswith("No sequence kept every normal rule") and "crossed feet allowed" in result["assumptions"][0]
+    assert not any(a.startswith("Feet are not crossed far past each other") for a in result["assumptions"])
+
+
+def test_both_feet_may_start_on_one_hold_once_that_rule_is_loosened():
+    holds = [hold(0.45, 0.60, role="start", use="hand", hid="a"), hold(0.55, 0.60, role="start", use="hand", hid="b"), hold(0.5, 0.82, role="start", use="foot", hid="c")]
+    points = beta.hold_points(holds, W, H, L)
+    assert (0, 1, 2, 2) not in beta._Problem(holds, points, BODY).start_states()
+    assert (0, 1, 2, 2) in beta._Problem(holds, points, BODY, beta.RULE_LADDER[2]).start_states()
+
+
+def test_a_foot_level_with_the_hands_is_used_only_when_nothing_else_works():
+    holds = [hold(0.45, 0.60, role="start", use="hand", hid="a"), hold(0.55, 0.60, role="start", use="hand", hid="b"), hold(0.7, 0.60, use="foot", hid="c"),
+             hold(0.5, 0.52, use="hand", hid="g"), hold(0.5, 0.46, role="finish", use="hand", hid="h")]
+    result = beta.candidate_sequences(holds, W, H, L, BODY)
+    assert result["status"] == "ready" and result["rules"]["key"] == "foot_above_hands"
+    assert any("foot_above_hands" in s["relaxed"] for c in result["candidates"] for s in c["steps"])
+
+
+def test_a_pull_direction_is_ignored_only_when_it_blocks_every_sequence():
+    result = beta.candidate_sequences(ladder(h6={"pull": "up"}, h7={"pull": "up"}), W, H, L, BODY)   # underclings above the head
+    assert result["status"] == "ready" and result["rules"]["key"] == "no_pull_direction"
+    assert any("against_pull" in s["relaxed"] for c in result["candidates"] for s in c["steps"])
+    assert beta.candidate_sequences(ladder(h6={"pull": "left"}), W, H, L, BODY)["rules"]["key"] == "strict"
+
+
+def test_the_loosest_rules_let_a_hand_move_with_no_foot_on_a_marked_hold():
+    holds = [hold(0.45, 0.60, role="start", use="hand", hid="a"), hold(0.55, 0.60, role="start", use="hand", hid="b"), hold(0.5, 0.82, role="start", use="foot", hid="c"),
+             hold(0.5, 0.52, use="hand", hid="g"), hold(0.5, 0.46, role="finish", use="hand", hid="h")]
+    result = beta.candidate_sequences(holds, W, H, L, BODY)
+    assert result["status"] == "ready" and result["rules"]["key"] == "loosest"
+    assert any("no_feet" in s["relaxed"] for c in result["candidates"] for s in c["steps"])
+
+
+def test_last_of_all_one_hand_may_rest_on_the_wall_away_from_the_marks():
+    holds = [hold(0.45, 0.60, role="start", use="hand", hid="a"), hold(0.55, 0.60, role="start", use="hand", hid="b"), hold(0.5, 0.85, role="start", use="foot", hid="c"),
+             hold(0.6, 0.66, use="foot", hid="d"), hold(0.5, 0.38, role="finish", use="hand", hid="h")]       # the finish is out of reach from any other hand hold
+    result = beta.candidate_sequences(holds, W, H, L, BODY)
+    assert result["status"] == "ready" and result["rules"]["key"] == "free_hand"
+    for candidate in result["candidates"]:
+        free = [s for s in candidate["steps"] if s["to_hold"] == beta.OFF_WALL]
+        assert free and all(s["limb"].endswith("hand") and s["to_point"] is None and not s["match"] for s in free)
+        assert all(beta.OFF_WALL not in (state["left_hand"], state["right_hand"]) or state["left_hand"] != state["right_hand"] for state in placements(candidate))
+        assert "free_hand" in candidate["relaxed_names"] and len(candidate["figures"]) == len(candidate["steps"]) + 1
+        last = list(placements(candidate))[-1]
+        assert last["left_hand"] == last["right_hand"] == 4                                      # still ends with both hands on the finish
+    problem = beta._Problem(holds, beta.hold_points(holds, W, H, L), BODY)
+    assert not problem.humanly((beta.OFF_WALL, 1, 2, 3))                                           # never under the normal rules
+    loosest = beta._Problem(holds, beta.hold_points(holds, W, H, L), BODY, beta.RULE_LADDER[-1])
+    assert loosest.humanly((beta.OFF_WALL, 1, 2, 3)) and not loosest.humanly((beta.OFF_WALL, 1, beta.OFF_WALL, beta.OFF_WALL))   # never hanging from one hand alone
 
 
 def test_matches_and_top_outs_are_named():

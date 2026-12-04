@@ -8,12 +8,12 @@ wall. It is never the best or easiest beta.
 from __future__ import annotations
 
 import heapq
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Sequence
 
 import numpy as np
 
-BETA_VERSION = "candidate-beta-v3"
+BETA_VERSION = "candidate-beta-v4"
 MIN_BODY_SAMPLES = 30
 PALM_OF_FOREARM = 0.35            # the same share used to place a resting hand beyond its tracked wrist
 REFINE_BAND_L = 0.2               # placements this close to the limit are solved on the fine grid before being ruled in or out
@@ -119,6 +119,46 @@ def body_model(samples: Sequence[dict[str, Any]], width: int, height: int, lengt
     return Body(float(np.percentile(arms, 95)) / length_px, float(np.percentile(legs, 95)) / length_px, len(arms), len(legs))
 
 
+@dataclass(frozen=True)
+class Rules:
+    """The limits a sequence must keep. STRICT is the normal set; the looser sets are tried only when it finds nothing."""
+    key: str = "strict"
+    label: str = "All rules"
+    foot_cross_L: float = MAX_FOOT_CROSS_L
+    feet_share_start: bool = False      # both feet may start on one hold
+    foot_above_hands: bool = False
+    use_pulls: bool = True
+    floor_L: float = MIN_FEASIBLE_MARGIN_L     # below zero lets a limb stretch past its estimated length by this much
+    hand_cross_L: float = MAX_HAND_CROSS_L
+    foot_spread_of_leg: float = MAX_FOOT_SPREAD_OF_LEG
+    foot_move_of_leg: float = MAX_FOOT_MOVE_OF_LEG
+    hand_move_of_arm: float = MAX_HAND_MOVE_OF_ARM
+    hips_below_feet_L: float = HIPS_BELOW_FEET_L
+    min_leg_fold_of_leg: float = MIN_LEG_FOLD_OF_LEG
+    hands_need_a_foot: bool = True
+    free_hand: bool = False             # one hand may rest on the wall away from the marked holds: a palm, a smear, or a hold nobody marked
+    max_states: int = MAX_STATES
+
+
+STRICT = Rules()
+_NO_CROSS = Rules("crossed_feet", "Crossed feet allowed", foot_cross_L=np.inf)
+_SHARED = Rules("shared_foothold", "Both feet may start on one hold", foot_cross_L=np.inf, feet_share_start=True)
+_HIGH = Rules("foot_above_hands", "A foot may go above the hands", foot_cross_L=np.inf, feet_share_start=True, foot_above_hands=True)
+_NO_PULL = Rules("no_pull_direction", "Pull directions ignored", foot_cross_L=np.inf, feet_share_start=True, foot_above_hands=True, use_pulls=False)
+_LOOSE = Rules("looser_body", "Longer reach and wider positions", foot_cross_L=np.inf, feet_share_start=True, foot_above_hands=True, use_pulls=False,
+               floor_L=-0.15, hand_cross_L=1.5, foot_spread_of_leg=1.8, foot_move_of_leg=1.4, hand_move_of_arm=2.5,
+               hips_below_feet_L=0.4, min_leg_fold_of_leg=0.25, max_states=45000)
+_LOOSEST = Rules("loosest", "Much longer reach, campus moves and smears", foot_cross_L=np.inf, feet_share_start=True, foot_above_hands=True, use_pulls=False,
+                 floor_L=-0.3, hand_cross_L=np.inf, foot_spread_of_leg=2.2, foot_move_of_leg=1.8, hand_move_of_arm=3.0,
+                 hips_below_feet_L=0.6, min_leg_fold_of_leg=0.15, hands_need_a_foot=False, max_states=60000)
+# The last set also drops the length cap on one hand move: the position it ends in must still be within reach.
+_FREE_HAND = replace(_LOOSEST, key="free_hand", label="One hand may rest on the wall away from the marked holds, and a hand move may be any length",
+                     free_hand=True, hand_move_of_arm=np.inf)
+# Tried in this order; each keeps every relaxation before it.
+RULE_LADDER = (STRICT, _NO_CROSS, _SHARED, _HIGH, _NO_PULL, _LOOSE, _LOOSEST, _FREE_HAND)
+FREE_HAND_COST = 2.0
+
+
 def _grid(center: np.ndarray, half: float, step: float) -> np.ndarray:
     axis = np.arange(-half, half + step / 2, step)
     return np.stack(np.meshgrid(center[0] + axis, center[1] + axis), -1).reshape(-1, 2)
@@ -149,7 +189,8 @@ def _strain(shoulders: np.ndarray, hips: np.ndarray, hands: np.ndarray, feet: np
     return total
 
 
-def _slack(shoulders: np.ndarray, hips: np.ndarray, hands: np.ndarray, feet: np.ndarray, body: Body, pulls: Sequence[str]) -> np.ndarray:
+def _slack(shoulders: np.ndarray, hips: np.ndarray, hands: np.ndarray, feet: np.ndarray, body: Body, pulls: Sequence[str],
+           rules: Rules = STRICT) -> np.ndarray:
     """Worst-limb slack of each torso position; minus infinity where the position is ruled out."""
     slack = np.full(len(shoulders), np.inf)
     if len(hands):
@@ -157,21 +198,22 @@ def _slack(shoulders: np.ndarray, hips: np.ndarray, hands: np.ndarray, feet: np.
     if len(feet):
         legs = np.linalg.norm(hips[:, None] - feet[None], axis=2)
         slack = np.minimum(slack, body.leg_L - legs.max(axis=1))
-        slack = np.where(legs.min(axis=1) >= MIN_LEG_FOLD_OF_LEG * body.leg_L, slack, -np.inf)       # a leg folds only so far
-        slack = np.where(hips[:, 1] <= feet[:, 1].max() + HIPS_BELOW_FEET_L, slack, -np.inf)         # the hips do not hang below the lowest foot
+        slack = np.where(legs.min(axis=1) >= rules.min_leg_fold_of_leg * body.leg_L, slack, -np.inf)       # a leg folds only so far
+        slack = np.where(hips[:, 1] <= feet[:, 1].max() + rules.hips_below_feet_L, slack, -np.inf)         # the hips do not hang below the lowest foot
     for hand, pull in zip(hands, pulls):
-        if pull:
+        if pull and rules.use_pulls:
             slack = np.where(_pull_ok(shoulders, hand, pull), slack, -np.inf)
     return slack
 
 
-def _rest(cores: np.ndarray, hands: np.ndarray, feet: np.ndarray, body: Body, pulls: Sequence[str] = ()) -> tuple[float, np.ndarray, float]:
+def _rest(cores: np.ndarray, hands: np.ndarray, feet: np.ndarray, body: Body, pulls: Sequence[str] = (),
+          rules: Rules = STRICT) -> tuple[float, np.ndarray, float]:
     """The least strained position that is within reach: (strain, torso center, lean). Strain is infinite when nothing is in reach."""
     best, where, lean = np.inf, cores[0], 0.0
     for angle in TORSO_ANGLES:
         up = np.array([np.sin(angle), -np.cos(angle)]) * 0.5
         shoulders, hips = cores + up, cores - up
-        strain = np.where(_slack(shoulders, hips, hands, feet, body, pulls) >= MIN_FEASIBLE_MARGIN_L, _strain(shoulders, hips, hands, feet, body, angle), np.inf)
+        strain = np.where(_slack(shoulders, hips, hands, feet, body, pulls, rules) >= rules.floor_L, _strain(shoulders, hips, hands, feet, body, angle), np.inf)
         index = int(np.argmin(strain))
         if strain[index] < best:
             best, where, lean = float(strain[index]), cores[index], float(angle)
@@ -179,7 +221,7 @@ def _rest(cores: np.ndarray, hands: np.ndarray, feet: np.ndarray, body: Body, pu
 
 
 def _best_slack(cores: np.ndarray, hands: np.ndarray, feet: np.ndarray, body: Body, pulls: Sequence[str] = (),
-                rest: list | None = None) -> tuple[float, np.ndarray, float, float]:
+                rest: list | None = None, rules: Rules = STRICT) -> tuple[float, np.ndarray, float, float]:
     """Largest worst-limb slack over torso centers and leans: (slack, center, lean, slack with the feet kept low).
 
     With `rest`, a list, the least strained position in reach is appended to it as (strain, center) from the same pass.
@@ -192,9 +234,9 @@ def _best_slack(cores: np.ndarray, hands: np.ndarray, feet: np.ndarray, body: Bo
     for angle in TORSO_ANGLES:
         up = np.array([np.sin(angle), -np.cos(angle)]) * 0.5
         shoulders, hips = cores + up, cores - up
-        slack = _slack(shoulders, hips, hands, feet, body, pulls)
-        if rest is not None and slack.max() >= MIN_FEASIBLE_MARGIN_L:
-            strain = np.where(slack >= MIN_FEASIBLE_MARGIN_L, _strain(shoulders, hips, hands, feet, body, angle), np.inf)
+        slack = _slack(shoulders, hips, hands, feet, body, pulls, rules)
+        if rest is not None and slack.max() >= rules.floor_L:
+            strain = np.where(slack >= rules.floor_L, _strain(shoulders, hips, hands, feet, body, angle), np.inf)
             if strain.min() < relaxed:
                 relaxed, relaxed_at = float(strain.min()), cores[int(np.argmin(strain))]
         index = int(np.argmax(slack))
@@ -208,26 +250,27 @@ def _best_slack(cores: np.ndarray, hands: np.ndarray, feet: np.ndarray, body: Bo
 
 
 def solve_pose(hands: Sequence[Sequence[float]], feet: Sequence[Sequence[float]], body: Body, pulls: Sequence[str] = (),
-               refine: bool = True, rest: list | None = None) -> tuple[float, np.ndarray, float, float]:
+               refine: bool = True, rest: list | None = None, rules: Rules = STRICT) -> tuple[float, np.ndarray, float, float]:
     """The stick-figure position with the most 2D slack: (slack, torso center, lean in radians, slack with low feet)."""
     hand_points = np.asarray(hands, float).reshape(-1, 2)
     foot_points = np.asarray(feet, float).reshape(-1, 2)
     center = np.vstack([hand_points, foot_points]).mean(axis=0)
-    best, where, lean, low = _best_slack(_grid(center, 2.5, 0.25), hand_points, foot_points, body, pulls, rest)
+    best, where, lean, low = _best_slack(_grid(center, 2.5, 0.25), hand_points, foot_points, body, pulls, rest, rules)
     if refine and np.isfinite(best):
-        fine, fine_where, fine_lean, fine_low = _best_slack(_grid(where, 0.3, 0.05), hand_points, foot_points, body, pulls)
+        fine, fine_where, fine_lean, fine_low = _best_slack(_grid(where, 0.3, 0.05), hand_points, foot_points, body, pulls, rules=rules)
         if fine >= best:
             best, where, lean = fine, fine_where, fine_lean
         low = max(low, fine_low)
     return best, where, lean, low
 
 
-def natural_pose(hands: Sequence[Sequence[float]], feet: Sequence[Sequence[float]], body: Body, pulls: Sequence[str] = ()) -> tuple[np.ndarray, float]:
+def natural_pose(hands: Sequence[Sequence[float]], feet: Sequence[Sequence[float]], body: Body, pulls: Sequence[str] = (),
+                 rules: Rules = STRICT) -> tuple[np.ndarray, float]:
     """A position for drawing: within reach and as relaxed as the holds allow. Returns (torso center, lean)."""
     hand_points = np.asarray(hands, float).reshape(-1, 2)
     foot_points = np.asarray(feet, float).reshape(-1, 2)
-    _, where, lean, _ = solve_pose(hand_points, foot_points, body, pulls)
-    strain, rest, rest_lean = _rest(_grid(where, 1.5, 0.1), hand_points, foot_points, body, pulls)
+    _, where, lean, _ = solve_pose(hand_points, foot_points, body, pulls, rules=rules)
+    strain, rest, rest_lean = _rest(_grid(where, 1.5, 0.1), hand_points, foot_points, body, pulls, rules)
     return (rest, rest_lean) if np.isfinite(strain) else (where, lean)
 
 
@@ -287,17 +330,24 @@ State = tuple[int, int, int, int]
 class _Problem:
     """One marked route in torso-length coordinates, with the solved position of every limb placement tried so far."""
 
-    def __init__(self, holds: Sequence[dict[str, Any]], points: np.ndarray, body: Body):
-        self.holds, self.points, self.body = holds, points, body
+    def __init__(self, holds: Sequence[dict[str, Any]], points: np.ndarray, body: Body, rules: Rules = STRICT, shared: dict | None = None):
+        """`shared` keeps solved positions across rule sets that solve a placement the same way."""
+        self.holds, self.points, self.body, self.rules = holds, points, body, rules
         self.pulls = [h.get("pull", "") or "" for h in holds]
-        self.cache: dict[State, tuple[float, float]] = {}
-        self.rests: dict[State, tuple[float, np.ndarray]] = {}
+        solver = (rules.use_pulls, rules.floor_L, rules.hips_below_feet_L, rules.min_leg_fold_of_leg)
+        self.cache, self.rests = (shared if shared is not None else {}).setdefault(solver, ({}, {}))
 
     def feet(self, state: State) -> np.ndarray:
         return self.points[[f for f in state[2:] if f != OFF_WALL]]
 
+    def hands(self, state: State) -> tuple[np.ndarray, list[str]]:
+        """Points and pull directions of the hands on marked holds. A hand resting on the wall elsewhere adds no limit."""
+        on = [h for h in state[:2] if h != OFF_WALL]
+        return self.points[on], [self.pulls[h] for h in on]
+
     def solve(self, state: State, refine: bool = False, rest: list | None = None) -> tuple[float, np.ndarray, float, float]:
-        return solve_pose(self.points[list(state[:2])], self.feet(state), self.body, [self.pulls[i] for i in state[:2]], refine, rest)
+        hands, pulls = self.hands(state)
+        return solve_pose(hands, self.feet(state), self.body, pulls, refine, rest, self.rules)
 
     def margins(self, state: State) -> tuple[float, float]:
         """(slack, slack with low feet), from the coarse grid."""
@@ -305,7 +355,7 @@ class _Problem:
             rest: list = []
             margin, _, _, low = self.solve(state, rest=rest)
             self.rests[state] = rest[0]
-            if abs(margin) < REFINE_BAND_L or abs(low) < REFINE_BAND_L:      # the coarse grid can miss a narrow feasible position
+            if abs(margin - self.rules.floor_L) < REFINE_BAND_L or abs(low) < REFINE_BAND_L:      # the coarse grid can miss a narrow feasible position
                 margin, _, _, low = self.solve(state, refine=True)
             self.cache[state] = (margin, low)
         return self.cache[state]
@@ -317,21 +367,50 @@ class _Problem:
 
     def humanly(self, state: State) -> bool:
         """Rules a reach circle cannot express: no foot above both hands, no deep cross of feet or hands, no splits."""
-        points = self.points
-        top_hand = min(points[state[0]][1], points[state[1]][1])
-        if any(points[foot][1] <= top_hand for foot in state[2:] if foot != OFF_WALL):
-            return False            # a heel hook might use this, but a plain model should not suggest it
-        if points[state[0]][0] - points[state[1]][0] > MAX_HAND_CROSS_L:
-            return False
-        if state[2] != OFF_WALL and state[3] != OFF_WALL:
-            if points[state[2]][0] - points[state[3]][0] > MAX_FOOT_CROSS_L:
+        points, rules = self.points, self.rules
+        if OFF_WALL in state[:2]:
+            if not rules.free_hand or state[0] == state[1] or state[2] == state[3] == OFF_WALL:
+                return False        # a free hand needs one hand and one foot on marked holds, or nothing would hold the body in place
+        else:
+            if points[state[0]][0] - points[state[1]][0] > rules.hand_cross_L:
                 return False
-            if float(np.linalg.norm(points[state[2]] - points[state[3]])) > MAX_FOOT_SPREAD_OF_LEG * self.body.leg_L:
+        top_hand = min(points[h][1] for h in state[:2] if h != OFF_WALL)
+        if not rules.foot_above_hands and any(points[foot][1] <= top_hand for foot in state[2:] if foot != OFF_WALL):
+            return False            # a heel hook might use this, but a plain model should not suggest it
+        if state[2] != OFF_WALL and state[3] != OFF_WALL:
+            if points[state[2]][0] - points[state[3]][0] > rules.foot_cross_L:
+                return False
+            if float(np.linalg.norm(points[state[2]] - points[state[3]])) > rules.foot_spread_of_leg * self.body.leg_L:
                 return False
         return True
 
     def allowed(self, state: State) -> bool:
-        return self.humanly(state) and self.margins(state)[0] >= MIN_FEASIBLE_MARGIN_L
+        return self.humanly(state) and self.margins(state)[0] >= self.rules.floor_L
+
+    def breaks(self, state: State) -> list[str]:
+        """Which normal rules this placement breaks, for tagging the steps of a sequence found under looser rules."""
+        if self.rules == STRICT:
+            return []
+        points, broken = self.points, []
+        top_hand = min(points[h][1] for h in state[:2] if h != OFF_WALL)
+        feet = [f for f in state[2:] if f != OFF_WALL]
+        if OFF_WALL in state[:2]:
+            broken.append("free_hand")
+        if len(feet) == 2 and points[state[2]][0] - points[state[3]][0] > MAX_FOOT_CROSS_L:
+            broken.append("crossed_feet")
+        if any(points[foot][1] <= top_hand for foot in feet):
+            broken.append("foot_above_hands")
+        if OFF_WALL not in state[:2] and points[state[0]][0] - points[state[1]][0] > MAX_HAND_CROSS_L:
+            broken.append("hands_crossed_far")
+        if len(feet) == 2 and float(np.linalg.norm(points[state[2]] - points[state[3]])) > MAX_FOOT_SPREAD_OF_LEG * self.body.leg_L:
+            broken.append("wide_feet")
+        hands, pulls = self.hands(state)
+        if solve_pose(hands, self.feet(state), self.body, pulls, rules=STRICT)[0] < MIN_FEASIBLE_MARGIN_L:
+            if any(pulls) and solve_pose(hands, self.feet(state), self.body, pulls, rules=replace(STRICT, use_pulls=False))[0] >= MIN_FEASIBLE_MARGIN_L:
+                broken.append("against_pull")
+            else:
+                broken.append("beyond_reach")
+        return broken
 
     def start_states(self) -> list[State]:
         """Limb placements to start from. A start hold the climber gave to one limb is used by that limb; the rest are tried."""
@@ -351,7 +430,8 @@ class _Problem:
         lefts = pool if fixed["left"] is None else [fixed["left"]]
         rights = pool if fixed["right"] is None else [fixed["right"]]
         any_fixed = fixed["left"] is not None or fixed["right"] is not None
-        tried: list[State] = [(left, right, a, b) for a in lefts for b in rights if a != b and (any_fixed or holds[a]["x"] <= holds[b]["x"])]
+        share = self.rules.feet_share_start
+        tried: list[State] = [(left, right, a, b) for a in lefts for b in rights if (a != b or share) and (any_fixed or holds[a]["x"] <= holds[b]["x"])]
         if named or any_fixed:
             tried += [(left, right, a, OFF_WALL) for a in lefts if fixed["right"] is None] + [(left, right, OFF_WALL, b) for b in rights if fixed["left"] is None]
         options = sorted(((self.margins(state)[0], state) for state in tried if self.allowed(state)), reverse=True)
@@ -377,12 +457,14 @@ def _search(problem: _Problem, profile: dict[str, float]) -> tuple[list[State] |
         costs[state], parents[state], moves_used[state] = 0.0, None, 0
         heapq.heappush(queue, (0.0, state))
     expanded, highest = 0, None
-    while queue and expanded < MAX_STATES:
+    rules = problem.rules
+    while queue and expanded < rules.max_states:
         cost, state = heapq.heappop(queue)
         if cost > costs[state]:
             continue
         expanded += 1
-        if highest is None or min(points[state[0]][1], points[state[1]][1]) < min(points[highest[0]][1], points[highest[1]][1]):
+        top = lambda s: min(points[h][1] for h in s[:2] if h != OFF_WALL)
+        if highest is None or top(state) < top(highest):
             highest = state
         if state[0] in finish and state[1] in finish:          # a problem is finished with both hands on the finish
             path = [state]
@@ -392,28 +474,29 @@ def _search(problem: _Problem, profile: dict[str, float]) -> tuple[list[State] |
         if moves_used[state] >= MAX_MOVES:
             continue
         for limb in range(4):
-            if limb < 2 and state[2] == OFF_WALL and state[3] == OFF_WALL:
+            if limb < 2 and state[2] == OFF_WALL and state[3] == OFF_WALL and rules.hands_need_a_foot:
                 continue                    # a hand may not leave until at least one foot is on a marked hold
-            for target in (hand_ok if limb < 2 else foot_ok):
+            for target in (hand_ok + ([OFF_WALL] if rules.free_hand else []) if limb < 2 else foot_ok):
                 if target == state[limb]:
                     continue
                 next_state = tuple(target if i == limb else v for i, v in enumerate(state))
                 if not problem.allowed(next_state):
                     continue
                 margin, low = problem.margins(next_state)
-                distance = 0.0 if state[limb] == OFF_WALL else float(np.linalg.norm(points[target] - points[state[limb]]))
-                if distance > (MAX_HAND_MOVE_OF_ARM * problem.body.arm_L if limb < 2 else MAX_FOOT_MOVE_OF_LEG * problem.body.leg_L):
+                distance = 0.0 if OFF_WALL in (state[limb], target) else float(np.linalg.norm(points[target] - points[state[limb]]))
+                if distance > (rules.hand_move_of_arm * problem.body.arm_L if limb < 2 else rules.foot_move_of_leg * problem.body.leg_L):
                     continue
                 strain, center = problem.rest(next_state)
                 shift = float(np.linalg.norm(center - problem.rest(state)[1]))
                 total = (cost + profile["move"] + profile["distance"] * distance + profile["tight"] * max(0.0, COMFORT_MARGIN_L - margin)
                          + profile["strain"] * strain + profile["shift"] * shift ** 2
                          + (profile["high_foot"] if limb >= 2 and low < MIN_FEASIBLE_MARGIN_L else 0.0)
-                         + (profile["one_foot"] if limb < 2 and OFF_WALL in state[2:] else 0.0))
+                         + (profile["one_foot"] if limb < 2 and OFF_WALL in state[2:] else 0.0)
+                         + (FREE_HAND_COST if OFF_WALL in next_state[:2] else 0.0))
                 if total < costs.get(next_state, np.inf):
                     costs[next_state], parents[next_state], moves_used[next_state] = total, state, moves_used[state] + 1
                     heapq.heappush(queue, (total, next_state))
-    return None, {"hands_reached": sorted({highest[0], highest[1]}) if highest else [], "search_limit_reached": expanded >= MAX_STATES}
+    return None, {"hands_reached": sorted({h for h in highest[:2] if h != OFF_WALL}) if highest else [], "search_limit_reached": expanded >= rules.max_states}
 
 
 def _two_bone(root: np.ndarray, tip: np.ndarray, length: float, away_from: np.ndarray, prefer_up: bool) -> np.ndarray:
@@ -435,7 +518,8 @@ def _two_bone(root: np.ndarray, tip: np.ndarray, length: float, away_from: np.nd
 def _figure(problem: _Problem, state: State) -> dict[str, list[float]]:
     """Joint positions of a stick figure in this placement, in torso-length coordinates. A sketch of one possible position."""
     body, points = problem.body, problem.points
-    core, lean = natural_pose(points[list(state[:2])], problem.feet(state), body, [problem.pulls[i] for i in state[:2]])
+    hands, pulls = problem.hands(state)
+    core, lean = natural_pose(hands, problem.feet(state), body, pulls, problem.rules)
     up = np.array([np.sin(lean), -np.cos(lean)])
     side = np.array([np.cos(lean), np.sin(lean)])           # toward the climber's right, seen from behind
     shoulders, hips = core + up * 0.5, core - up * 0.5
@@ -443,7 +527,8 @@ def _figure(problem: _Problem, state: State) -> dict[str, list[float]]:
               "left_shoulder": shoulders - side * SHOULDER_HALF_L, "right_shoulder": shoulders + side * SHOULDER_HALF_L,
               "left_hip": hips - side * HIP_HALF_L, "right_hip": hips + side * HIP_HALF_L}
     for index, name in enumerate(("left", "right")):
-        hand = points[state[index]]
+        out = -1 if name == "left" else 1          # a hand on the wall away from the marks is drawn low and to its side
+        hand = joints[f"{name}_shoulder"] + (side * out * 0.55 - up * 0.55) * body.arm_L if state[index] == OFF_WALL else points[state[index]]
         joints[f"{name}_hand"] = hand
         joints[f"{name}_elbow"] = _two_bone(joints[f"{name}_shoulder"], hand, body.arm_L, core, prefer_up=False)
         foot = state[2 + index]
@@ -462,19 +547,27 @@ def _describe(path: list[State], problem: _Problem, profile_key: str, to_image, 
     for before, after in zip(path, path[1:]):
         limb = next(i for i in range(4) if before[i] != after[i])
         margin, _, _, low = problem.solve(after, refine=True)
-        distance = 0.0 if before[limb] == OFF_WALL else float(np.linalg.norm(points[after[limb]] - points[before[limb]]))
+        distance = 0.0 if OFF_WALL in (before[limb], after[limb]) else float(np.linalg.norm(points[after[limb]] - points[before[limb]]))
         partner = after[1 - limb] if limb < 2 else after[5 - limb]
+        placed = after[limb] != OFF_WALL
         strain, center = problem.rest(after)
         shift = float(np.linalg.norm(center - problem.rest(before)[1]))
         margins.append(margin)
-        steps.append({"limb": LIMBS[limb], "from_hold": hold_of(before[limb]), "to_hold": hold_of(after[limb]), "distance_L": round(distance, 2),
+        relaxed = problem.breaks(after)
+        if problem.rules != STRICT and distance > (MAX_HAND_MOVE_OF_ARM * problem.body.arm_L if limb < 2 else MAX_FOOT_MOVE_OF_LEG * problem.body.leg_L):
+            relaxed.append("long_move")
+        if limb < 2 and before[2] == OFF_WALL and before[3] == OFF_WALL:
+            relaxed.append("no_feet")
+        steps.append({"relaxed": relaxed, "limb": LIMBS[limb], "from_hold": hold_of(before[limb]), "to_hold": hold_of(after[limb]), "distance_L": round(distance, 2),
                       "margin_L": round(margin, 2), "tight": bool(margin < COMFORT_MARGIN_L),
-                      "match": bool(partner == after[limb]), "crossed": bool(limb < 2 and points[after[0]][0] - points[after[1]][0] > CROSS_NOTE_L),
+                      "match": bool(placed and partner == after[limb]),
+                      "crossed": bool(limb < 2 and OFF_WALL not in after[:2] and points[after[0]][0] - points[after[1]][0] > CROSS_NOTE_L),
                       "high_foot": bool(limb >= 2 and low < MIN_FEASIBLE_MARGIN_L),
                       "strain": round(strain, 2), "strenuous": bool(strain >= HARD_STRAIN), "body_shift_L": round(shift, 2), "big_shift": bool(shift >= BIG_SHIFT_L),
-                      "on_volume": bool(is_volume(holds[after[limb]])), "to_point": None if to_image is None else to_image(points[after[limb]])})
+                      "on_volume": bool(placed and is_volume(holds[after[limb]])), "to_point": None if to_image is None or not placed else to_image(points[after[limb]])})
     last = holds[next(h for h in path[-1][:2] if holds[h].get("role") == "finish")]
-    output = {"profile": profile_key, "label": PROFILES[profile_key]["label"],
+    start_relaxed = problem.breaks(path[0]) + (["shared_foothold"] if path[0][2] == path[0][3] != OFF_WALL else [])
+    output = {"profile": profile_key, "label": PROFILES[profile_key]["label"], "start_relaxed": start_relaxed,
               "start": {limb: hold_of(path[0][i]) for i, limb in enumerate(LIMBS)}, "feet_start_off_wall": path[0][2] == OFF_WALL and path[0][3] == OFF_WALL,
               "start_margin_L": round(first, 2), "steps": steps,
               "move_count": len(steps), "total_distance_L": round(sum(s["distance_L"] for s in steps), 2),
@@ -482,7 +575,9 @@ def _describe(path: list[State], problem: _Problem, profile_key: str, to_image, 
               "tight_moves": int(sum(s["tight"] for s in steps)), "high_foot_moves": int(sum(s["high_foot"] for s in steps)),
               "strenuous_moves": int(sum(s["strenuous"] for s in steps)), "big_shifts": int(sum(s["big_shift"] for s in steps)),
               "effort": round(sum(s["strain"] for s in steps) + sum(s["body_shift_L"] ** 2 for s in steps), 2),
-              "matches": int(sum(s["match"] for s in steps)), "tops_out": (last.get("hold_type") or "").strip().lower() == TOP_OUT_TYPE}
+              "matches": int(sum(s["match"] for s in steps)), "tops_out": (last.get("hold_type") or "").strip().lower() == TOP_OUT_TYPE,
+              "relaxed_moves": int(sum(bool(s["relaxed"]) for s in steps)),
+              "relaxed_names": {key: RELAXED_TAGS[key] for key in RELAXED_TAGS if key in start_relaxed or any(key in s["relaxed"] for s in steps)}}
     if to_image is not None:
         output["figures"] = [{name: to_image(point) for name, point in _figure(problem, state).items()} for state in path]
     return output
@@ -503,16 +598,47 @@ def plane_to_image(plane, torso_units: float, width: int, height: int):
     return convert
 
 
+RELAXED_TAGS = {
+    "crossed_feet": "feet crossed",
+    "shared_foothold": "both feet start on one hold",
+    "foot_above_hands": "foot above the hands",
+    "against_pull": "against the marked pull direction",
+    "beyond_reach": "past the usual reach or body limits",
+    "hands_crossed_far": "hands crossed far",
+    "wide_feet": "feet very wide",
+    "long_move": "very long move",
+    "no_feet": "hand moves with no foot on a marked hold",
+    "free_hand": "one hand on the wall, not on a marked hold",
+}
+# Assumptions that stop being true once a rule set allows what they rule out.
+_RULE_ASSUMPTIONS = {
+    "A foot higher than both hands": lambda r: r.foot_above_hands,
+    "Pull direction is used only": lambda r: not r.use_pulls,
+    "The hips stay above the lowest foot": lambda r: r.hips_below_feet_L > HIPS_BELOW_FEET_L,
+    "One step moves a foot no farther": lambda r: r.foot_move_of_leg > MAX_FOOT_MOVE_OF_LEG,
+    "Feet are not crossed far past each other": lambda r: r.foot_cross_L > MAX_FOOT_CROSS_L,
+}
+
+
+def _assumptions(rules: Rules) -> list[str]:
+    kept = [a for a in ASSUMPTIONS if not any(a.startswith(start) and broken(rules) for start, broken in _RULE_ASSUMPTIONS.items())]
+    if rules == STRICT:
+        return kept
+    relaxed = [r.label.lower() for r in RULE_LADDER[1:RULE_LADDER.index(rules) + 1]]
+    return [f"No sequence kept every normal rule, so the rules were loosened one at a time until one was found: {'; '.join(relaxed)}. "
+            "Moves that need a loosened rule are tagged, and they are less likely to work as drawn.", *kept]
+
+
 def _stuck_note(reached: dict[str, Any]) -> str:
     where = " and ".join(f"H{i + 1}" for i in reached.get("hands_reached", []))
     if reached.get("search_limit_reached"):
         return ("The search stopped at its size limit before reaching the finish" + (f", with the hands as far as {where}" if where else "") +
                 ". Marking only the holds of this problem, with their hand and foot use, makes it smaller.")
-    return ((f"The search got the hands as far as {where} and found no way on. " if where else "No sequence was found. ") +
-            "From there, no marked hold is within reach without a foot above both hands, crossed feet, or a body position that does not fit a marked pull direction. "
+    return ((f"Even with every rule loosened, the search got the hands only as far as {where} and found no way on. " if where else "No sequence was found, even with every rule loosened. ") +
+            "Crossed feet, a foot above the hands, ignoring pull directions, reaching past your estimated limb lengths, moving a hand with no foot on a marked hold, "
+            "and resting one hand on the wall away from the marked holds were all tried. "
             "Check that every hold you would use is marked, footholds included, that hand and foot uses are right, and that the picture's scale is right. "
-            "This does not mean the problem is impossible: dynamic moves, smears, heel hooks, and unmarked holds are not modeled, "
-            "and neither is balancing with a hand flat on the wall, as on a slab or across a volume. Every planned position keeps both hands on marked holds.")
+            "This does not mean the problem is impossible: jumps, heel hooks, toe hooks, and the shape of holds and volumes are not modeled.")
 
 
 def candidate_sequences(holds: Sequence[dict[str, Any]], width: int, height: int, length_px: float, body: Body | None,
@@ -536,7 +662,8 @@ def candidate_sequences(holds: Sequence[dict[str, Any]], width: int, height: int
         radii = np.array([h.get("radius", 0.0) * width / length_px for h in holds], float)
     marked = holds
     holds, points, source = expand_volumes(marked, np.asarray(points, float), np.asarray(radii, float))
-    problem = _Problem(holds, points, body)
+    shared: dict = {}
+    problem = _Problem(holds, points, body, STRICT, shared)
     unspecified = sum(1 for h in marked if not h.get("use") and not is_volume(h))
     extra = ([] if len(marked) < 1 else ["If the feet start off the wall, the sequence assumes you can step from the ground onto the first marked foothold."]) + ([f"{unspecified} marked holds have no hand or foot use set, so they were treated as possible for both. Mark them to refine this."]
              if unspecified else [])
@@ -546,21 +673,29 @@ def candidate_sequences(holds: Sequence[dict[str, Any]], width: int, height: int
         extra.append("A volume is planned as three usable spots, on the top, left, and right of its circle, for hands or feet. Its real surface and angle are not known.")
     if any(_start_limb(h) for h in marked):
         extra.append("Start holds you gave to a hand or foot are used by that limb. The other limbs start where the reach geometry fits best.")
-    seen, found, stuck = set(), [], {}
-    for key, profile in PROFILES.items():
-        path, reached = _search(problem, profile)
-        if path is None:
-            stuck = stuck or {**reached, "hands_reached": sorted({source[i] for i in reached.get("hands_reached", [])})}
-            continue
-        if tuple(path) in seen:
-            continue
-        seen.add(tuple(path))
-        found.append(_describe(path, problem, key, to_image, source))
-        if OFF_WALL in path[-1][2:]:
-            extra.append(f"The {PROFILES[key]['label'].lower()} candidate ends with a foot off the marked holds, so check where that foot would really go.")
+    # The normal rules first. Only when they allow no sequence at all is the next looser set tried, keeping every relaxation before it.
+    for rules in RULE_LADDER:
+        problem = _Problem(holds, points, body, rules, shared)
+        seen, found, stuck, ends = set(), [], {}, []
+        for key, profile in PROFILES.items():
+            path, reached = _search(problem, profile)
+            if path is None:
+                stuck = stuck or {**reached, "hands_reached": sorted({source[i] for i in reached.get("hands_reached", [])})}
+                continue
+            if tuple(path) in seen:
+                continue
+            seen.add(tuple(path))
+            found.append(_describe(path, problem, key, to_image, source))
+            if OFF_WALL in path[-1][2:]:
+                ends.append(f"The {PROFILES[key]['label'].lower()} candidate ends with a foot off the marked holds, so check where that foot would really go.")
+        if found:
+            break
+    level = RULE_LADDER.index(rules)
+    applied = {"key": rules.key, "level": level, "relaxed": [r.key for r in RULE_LADDER[1:level + 1]],
+               "relaxed_labels": [r.label for r in RULE_LADDER[1:level + 1]]}
     if not found:
-        return {**base, "status": "no_candidate", "needs": [], "assumptions": [*ASSUMPTIONS, *extra], "stuck": stuck, "note": _stuck_note(stuck)}
-    return {**base, "status": "ready", "needs": [], "assumptions": [*ASSUMPTIONS, *extra], "body": body.public(), "candidates": found}
+        return {**base, "status": "no_candidate", "needs": [], "assumptions": [*_assumptions(rules), *extra], "stuck": stuck, "note": _stuck_note(stuck), "rules": applied}
+    return {**base, "status": "ready", "needs": [], "assumptions": [*_assumptions(rules), *extra, *ends], "body": body.public(), "candidates": found, "rules": applied}
 
 
 # ---- reach lengths from the climber's own height and wingspan, for planning without a tracked video

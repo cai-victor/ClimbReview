@@ -86,6 +86,56 @@ def test_streaks_edge_regions_and_far_larger_regions_are_not_suggested():
     assert sorted((round(s["x"] * 240), round(s["y"] * 600)) for s in found) == sorted(SPOTS)
 
 
+def shaded_hold(image, center, radius, color, shade=0.45):
+    """A hold lit from above: the lower half is the same paint in shadow (every channel scaled down)."""
+    cv2.circle(image, center, radius, color, -1)
+    lower = np.zeros(image.shape[:2], np.uint8)
+    cv2.circle(lower, center, radius, 1, -1)
+    lower[: center[1] + 2] = 0
+    image[lower == 1] = (np.array(color) * shade).astype(np.uint8)
+
+
+def test_tapping_the_shaded_side_of_a_hold_finds_the_whole_hold():
+    image = np.full((600, 400, 3), WALL, np.uint8)
+    shaded_hold(image, (200, 300), 24, RED)
+    fit = hs.fit_region(image, 200 / 400, 315 / 600)                      # tap in the shadow
+    assert fit["radius"] * 400 == pytest.approx(24, abs=3)
+    assert (fit["x"] * 400, fit["y"] * 600) == (pytest.approx(200, abs=3), pytest.approx(300, abs=3))
+
+
+def test_shaded_and_lit_holds_of_one_color_are_suggested_together():
+    image = np.full((600, 400, 3), WALL, np.uint8)
+    shaded_hold(image, (100, 450), 20, RED)
+    for center in ((300, 450), (120, 150)):
+        cv2.circle(image, center, 20, RED, -1)
+    found = hs.suggest(image, 100 / 400, 462 / 600)["suggestions"]       # tapped in the shadow
+    assert sorted((round(s["x"] * 400 / 10), round(s["y"] * 600 / 10)) for s in found) == [(10, 45), (12, 15), (30, 45)]
+
+
+def test_tapping_a_chalk_spot_finds_the_hold_under_it():
+    image = np.full((600, 400, 3), (190, 200, 205), np.uint8)
+    cv2.circle(image, (200, 300), 26, RED, -1)
+    cv2.circle(image, (205, 295), 9, (238, 238, 240), -1)                 # chalk on the hold
+    fit = hs.fit_region(image, 205 / 400, 295 / 600)
+    assert fit["radius"] * 400 == pytest.approx(26, abs=3)
+
+
+def test_a_black_hold_on_a_colored_panel_is_not_taken_for_the_panel():
+    image = np.full((600, 400, 3), WALL, np.uint8)
+    cv2.rectangle(image, (100, 200), (300, 400), RED, -1)                 # a red panel, smaller than the wall limit
+    cv2.circle(image, (200, 300), 14, (25, 25, 25), -1)
+    fit = hs.fit_region(image, 0.5, 0.5)
+    assert fit["radius"] * 400 == pytest.approx(14, abs=3)
+
+
+def test_same_colored_holds_that_touch_are_outlined_separately():
+    image = np.full((600, 400, 3), WALL, np.uint8)
+    cv2.circle(image, (170, 300), 26, BLUE, -1)
+    cv2.circle(image, (226, 300), 26, BLUE, -1)                           # overlapping by 6 pixels: a narrow neck
+    fit = hs.fit_region(image, 170 / 400, 0.5)
+    assert fit["radius"] * 400 < 34 and fit["x"] * 400 < 185
+
+
 def test_result_says_it_is_not_confirmation():
     image = wall()
     assert "not confirmed holds" in hs.suggest(image, *tap(image, SPOTS[0]))["note"]
@@ -165,8 +215,9 @@ def test_a_longer_reach_can_make_a_route_plannable():
     results = {}
     for name, (height, span) in {"short": (150, 140), "tall": (195, 205)}.items():
         measured = beta.body_from_measurements(height, span)
-        results[name] = beta.candidate_sequences(holds, 600, 1000, beta.torso_px(scale, 600, 1000, measured.torso_cm), measured.body)["status"]
-    assert results == {"short": "no_candidate", "tall": "ready"}
+        output = beta.candidate_sequences(holds, 600, 1000, beta.torso_px(scale, 600, 1000, measured.torso_cm), measured.body)
+        results[name] = (output["status"], output["rules"]["level"] > 0)
+    assert results == {"short": ("ready", True), "tall": ("ready", False)}     # the short climber only with loosened rules
 
 
 # ---- photo import through the real API and worker

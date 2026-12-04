@@ -203,16 +203,19 @@ export interface Coaching {
   sources: Record<string, { title: string; url: string }>;
   top_card_ids: string[]; story?: Story; cards_after_leaving_wall?: number; glance: Glance; observed_route: ObservedRoute | null; perspective: Perspective | null;
 }
-export interface BetaStep { limb: string; from_hold: number; to_hold: number; distance_L: number; margin_L: number; tight: boolean; match?: boolean; crossed?: boolean; high_foot?: boolean; strenuous?: boolean; big_shift?: boolean; on_volume?: boolean; to_point?: [number, number] | null }
+export interface BetaStep { limb: string; from_hold: number; to_hold: number; distance_L: number; margin_L: number; tight: boolean; match?: boolean; crossed?: boolean; high_foot?: boolean; strenuous?: boolean; big_shift?: boolean; on_volume?: boolean; to_point?: [number, number] | null; relaxed?: string[] }
 /** Joint positions of the sketch figure for one placement, as fractions of the picture. */
 export type BetaPose = Record<string, [number, number]>;
-export interface BetaCandidate { id: string; profile: string; label: string; start: Record<string, number>; feet_start_off_wall: boolean; start_margin_L: number; steps: BetaStep[]; move_count: number; total_distance_L: number; largest_move_L: number; tightest_margin_L: number; tight_moves: number; high_foot_moves?: number; strenuous_moves?: number; big_shifts?: number; matches?: number; tops_out?: boolean; figures?: BetaPose[]; feedback: Feedback }
+export interface BetaCandidate { id: string; profile: string; label: string; start: Record<string, number>; feet_start_off_wall: boolean; start_margin_L: number; steps: BetaStep[]; move_count: number; total_distance_L: number; largest_move_L: number; tightest_margin_L: number; tight_moves: number; high_foot_moves?: number; strenuous_moves?: number; big_shifts?: number; matches?: number; tops_out?: boolean; figures?: BetaPose[]; feedback: Feedback;
+  start_relaxed?: string[]; relaxed_moves?: number; relaxed_names?: Record<string, string> }
+/** Which rule set found the candidates. Level 0 is every normal rule; higher levels loosened them in order. */
+export interface BetaRules { key: string; level: number; relaxed: string[]; relaxed_labels: string[] }
 export interface Perspective {
   applied: boolean; reason?: string; detail?: string; bolts_used?: number; scale_change?: number; holds_on_fitted_face?: number; holds?: number; assumption?: string;
   tilt?: { status: string; angle_to_camera_deg?: number; top_toward_camera_deg?: number; turned_sideways_deg?: number; note?: string; reason?: string };
 }
 export interface WallGeometry { status: string; reason: string | null; grid_points: [number, number][]; summary: Perspective }
-export interface BetaResult { perspective?: Perspective; status: "ready" | "setup_needed" | "no_candidate" | "no_map"; needs: string[]; candidates: BetaCandidate[]; hold_map: HoldMapSummary | null; assumptions?: string[]; note?: string; stuck?: { hands_reached: number[]; search_limit_reached: boolean } }
+export interface BetaResult { perspective?: Perspective; status: "ready" | "setup_needed" | "no_candidate" | "no_map"; needs: string[]; candidates: BetaCandidate[]; hold_map: HoldMapSummary | null; assumptions?: string[]; note?: string; stuck?: { hands_reached: number[]; search_limit_reached: boolean }; rules?: BetaRules }
 export interface ComparisonResult {
   status: "needs_labels" | "no_match" | "ready"; meaning: string;
   attempts: { id: string; title: string; outcome: string; is_current: boolean; metrics: { attempt_ms: number; foot_coverage: (number | null)[]; coverage_ok: boolean; foot_moves_per_analyzable_minute: number | null; reaches_evaluated: number; reaches_with_foot_setup: number | null } | null }[];
