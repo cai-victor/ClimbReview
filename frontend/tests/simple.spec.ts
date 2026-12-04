@@ -80,6 +80,22 @@ test("upload, automatic analysis, simple view, and two-click route setup", async
   expect((await (await request.get(`/api/attempts/${attemptId}/hold-maps`)).json())).toHaveLength(0);   // nothing saved yet
   await page.locator('[data-testid="proposed-hold"][data-role=""]').first().click({ timeout: 10_000 });    // any plain route hold as the start
   await expect(page.locator('[data-testid="proposed-hold"][data-role="start"]')).toHaveCount(1);
+  // Any hold can be made the finish by clicking through start to finish; the proposed finish then becomes a route hold.
+  const holdsNow = page.getByTestId("proposed-hold");
+  const target = await svg.evaluate((node) => {
+    const circles = [...node.querySelectorAll('[data-testid="proposed-hold"]')];
+    let best = -1;
+    circles.forEach((c, i) => { if (c.getAttribute("data-role") === "" && (best < 0 || Number(c.getAttribute("cy")) < Number(circles[best].getAttribute("cy")))) best = i; });
+    const view = (node as SVGSVGElement).viewBox.baseVal;
+    return { index: best, x: Number(circles[best].getAttribute("cx")) / view.width, y: Number(circles[best].getAttribute("cy")) / view.height };
+  });
+  const oldFinish = await svg.evaluate((node) => [...node.querySelectorAll('[data-testid="proposed-hold"]')].findIndex((c) => c.getAttribute("data-role") === "finish"));
+  await holdsNow.nth(target.index).click({ timeout: 10_000 });
+  await expect(holdsNow.nth(target.index)).toHaveAttribute("data-role", "start");
+  await holdsNow.nth(target.index).click({ timeout: 10_000 });
+  await expect(holdsNow.nth(target.index)).toHaveAttribute("data-role", "finish");
+  await expect(holdsNow.nth(oldFinish)).toHaveAttribute("data-role", "");
+  await expect(page.locator('[data-testid="proposed-hold"][data-role="finish"]')).toHaveCount(1);
   // A hold the color match missed can be added by clicking bare wall; it is saved with the rest.
   const bare = await svg.evaluate((node) => {
     const s = node as SVGSVGElement, w = s.viewBox.baseVal.width, h = s.viewBox.baseVal.height;
@@ -103,7 +119,11 @@ test("upload, automatic analysis, simple view, and two-click route setup", async
   expect(maps).toHaveLength(1);
   expect(maps[0].holds).toHaveLength(proposed + 1);
   expect(maps[0].holds.filter((h: { role: string }) => h.role === "start")).toHaveLength(1);
-  expect(maps[0].holds.filter((h: { role: string }) => h.role === "finish")).toHaveLength(1);
+  const finishes = maps[0].holds.filter((h: { role: string; use: string }) => h.role === "finish");
+  expect(finishes).toHaveLength(1);
+  expect(["hand", "both"]).toContain(finishes[0].use);
+  expect(finishes[0].x).toBeCloseTo(target.x, 3);   // the hold chosen as finish, not the proposed one
+  expect(finishes[0].y).toBeCloseTo(target.y, 3);
   await expect(page.getByTestId("observed-route")).toBeVisible({ timeout: 60_000 });
   const after = await (await request.get(`/api/analyses/${runId}/coaching`)).json();
   console.log(`alignment ${after.hold_map.alignment.status}; visits ${after.observed_route.visits.length}; unvisited ${after.observed_route.unvisited.length}; uses ${maps[0].holds.filter((h: { use: string }) => h.use).length}/${maps[0].holds.length}`);

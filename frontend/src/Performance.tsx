@@ -347,9 +347,13 @@ export function RouteSetup({ runId, attemptId, onDone }: { runId: string; attemp
     const radius = radii.length ? radii[Math.floor(radii.length / 2)] : 0.03;
     setHolds((list) => [...list, { x: at.x, y: at.y, radius, role: "", use: "", visited_by: [], skip: false, added: true }]);
   };
-  // Clicking a proposed hold cycles it: route hold, start hold, left out.
-  const cycle = (index: number) => setHolds((list) => list.map((h, i) => i !== index ? h
-    : h.skip ? { ...h, skip: false } : h.role === "start" ? { ...h, role: "", skip: true } : h.role === "finish" ? { ...h, role: "", skip: true } : { ...h, role: "start" }));
+  // Clicking a hold cycles it: route hold, start, finish, left out, and back. There can be several starts but one finish,
+  // so making a hold the finish turns the previous finish back into a route hold. Two-hold finishes can be set in the hold editor.
+  const cycle = (index: number) => setHolds((list) => {
+    const h = list[index];
+    const next = h.skip ? { ...h, skip: false, role: "" as const } : h.role === "" ? { ...h, role: "start" as const } : h.role === "start" ? { ...h, role: "finish" as const } : { ...h, role: "" as const, skip: true };
+    return list.map((item, i) => i === index ? next : next.role === "finish" && item.role === "finish" ? { ...item, role: "" as const } : item);
+  });
   const kept = holds.filter((h) => !h.skip);
   const starts = kept.filter((h) => h.role === "start").length, finish = kept.some((h) => h.role === "finish");
   const save = async () => {
@@ -357,7 +361,7 @@ export function RouteSetup({ runId, attemptId, onDone }: { runId: string; attemp
     setBusy(true); setError("");
     try {
       const map = await holdApi.create(attemptId, { name: "My route", reference_frame_ms: wall.reference_frame_ms });
-      for (const h of kept) await holdApi.addHold(map.id, { x: h.x, y: h.y, radius: h.radius, route: "", hold_type: "", role: h.role, use: h.role === "start" && h.use !== "hand" ? "both" : h.use });   // a start hold is always usable by hands
+      for (const h of kept) await holdApi.addHold(map.id, { x: h.x, y: h.y, radius: h.radius, route: "", hold_type: "", role: h.role, use: h.role === "start" && h.use !== "hand" ? "both" : h.role === "finish" && h.use !== "both" ? "hand" : h.use });   // start and finish holds are always usable by hands
       onDone();
     } catch (e) { setError((e as Error).message); setBusy(false); }
   };
@@ -376,8 +380,8 @@ export function RouteSetup({ runId, attemptId, onDone }: { runId: string; attemp
           <p className="notice-text small-text" role="status" data-testid="route-step">
             {!proposal ? (busy ? "Finding holds like that one…" : region ? "Step 2 of 3: drag a box around one hold of your route, close to its edges." : "Step 1 of 3: drag a box around your whole climb: all of its holds, and as little else as you can.")
               : proposal.status !== "proposed" ? proposal.reason
-              : starts === 0 ? "Step 3 of 3: click your start hold or holds. Click a wrong outline twice to leave it out, or click the wall to add a hold that was missed."
-              : "Check the outlines, then save. Click the wall to add a missed hold. You can still adjust everything in the hold editor."}
+              : starts === 0 ? "Step 3 of 3: click your start hold or holds. Each click on a hold moves it on: start, finish, left out, then back. Click the wall to add a hold that was missed."
+              : "Check the outlines, then save. Clicking a hold moves it on: start, finish, left out, route hold. Click the wall to add a missed hold."}
           </p>
           <div className="beta-stage" style={{ aspectRatio: `${wall.width} / ${wall.height}` }}>
             <img src={wall.image_url} alt="Wall picture combined from the video, with the climber removed" />
@@ -401,7 +405,7 @@ export function RouteSetup({ runId, attemptId, onDone }: { runId: string; attemp
           <p className="muted small-text">{wall.detail}</p>
           {proposal?.status === "proposed" && (
             <>
-              <p className="small-text" data-testid="route-summary">{kept.length} holds. Green is start, red is the proposed finish (the highest hold), yellow is the rest{holds.some((h) => h.added && !h.skip) ? ", white is a hold you added" : ""}. Solid yellow outlines are holds a tracked hand or foot rested near; dashed ones share the color only. Proposed use is set for {kept.filter((h) => h.use).length} of them.</p>
+              <p className="small-text" data-testid="route-summary">{kept.length} holds. Green is start, red is the finish (the highest hold is proposed; click another hold until it turns red to change it), yellow is the rest{holds.some((h) => h.added && !h.skip) ? ", white is a hold you added" : ""}. Solid yellow outlines are holds a tracked hand or foot rested near; dashed ones share the color only. Proposed use is set for {kept.filter((h) => h.use).length} of them.</p>
               <ul className="plain-list small-text">{[...proposal.notes.filter((n) => starts === 0 || !n.startsWith("Choose your start")), proposal.disclaimer ?? "", proposal.color_note].filter(Boolean).map((note) => <li key={note}>{note}</li>)}</ul>
             </>
           )}
@@ -411,7 +415,7 @@ export function RouteSetup({ runId, attemptId, onDone }: { runId: string; attemp
             {region && <button className="button" data-testid="route-redraw" onClick={() => { setRegion(null); setProposal(null); setHolds([]); }}>Redraw the climb's box</button>}
             <label className="small-text">Color match <select value={tolerance} data-testid="route-tolerance" onChange={(e) => setTolerance(e.target.value)}><option value="strict">Strict</option><option value="normal">Normal</option><option value="loose">Loose</option></select></label>
           </div>
-          {proposal?.status === "proposed" && !finish && <p className="muted small-text">The proposed finish was left out. Set the finish in the hold editor after saving, or pick again.</p>}
+          {proposal?.status === "proposed" && !finish && <p className="muted small-text">No finish is set. Click a hold until it turns red to make it the finish.</p>}
         </>
       )}
     </div>

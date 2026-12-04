@@ -300,6 +300,7 @@ The search budget rises to 45,000 and then 60,000 placements for the last three 
 - The attempt page's route setup uses the same two drags (`/api/analyses/{run_id}/route-proposal-in-box`), then a click on the start hold. The user was in that setup, not the hold editor, when the first version "did not work in the Mac app".
 - After the proposal, the user asked to click to add a hold the match missed. A click on bare wall adds one, sized at the median of the proposed holds and outlined white, so it is not shown as color-matched or as visited by the climber.
 - The user asked for the sequence replay to play on the clean wall made when marking holds. It now uses the map's wall picture with the climber removed, so the sketch figure is not drawn over the real climber; the video frame is only a fallback. The hold coordinates are unchanged because that picture is built for the map's own reference frame.
+- The user found the finish was always the highest hold. In the route setup a click now cycles a hold through route hold, start, finish and left out, so any hold can be either. One finish at a time keeps the cycle predictable: a new finish replaces the old one. The highest hold is still only the first proposal.
 
 Reason: a learned hold-versus-wall contrast replaces fixed hue and saturation thresholds. It handles a pale hold on a white wall, and dark holds on a teal wall, without one threshold for every wall.
 
