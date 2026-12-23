@@ -187,6 +187,17 @@ This writes two files to `dist/`, neither with videos or personal data:
 | [docs/STATUS.md](docs/STATUS.md) | What is implemented, what was tested, and what remains |
 | [docs/SOURCES.md](docs/SOURCES.md) | External documentation the design relies on |
 
+Reports from individual development phases, each with its checks and limits:
+
+| Report | What it covers |
+| --- | --- |
+| [docs/FOOTWORK_REPORT.md](docs/FOOTWORK_REPORT.md) | How foot tracking was added and checked on tripod footage |
+| [docs/PERFORMANCE_REPORT.md](docs/PERFORMANCE_REPORT.md) | What the coaching cards contain and when each one appears |
+| [docs/ROUTE_TOOLS_REPORT.md](docs/ROUTE_TOOLS_REPORT.md) | Hold suggestions by color and planning a route from a photo |
+| [docs/AUTOMATION_REPORT.md](docs/AUTOMATION_REPORT.md) | Automatic analysis, quicker route setup, and hold-aware feedback |
+| [docs/WALL_GEOMETRY_REPORT.md](docs/WALL_GEOMETRY_REPORT.md) | Reading the wall angle from the bolt grid, and its limits |
+| [docs/TRAINING_REPORT.md](docs/TRAINING_REPORT.md) | The experimental wrist-motion forecast and how it compared with a simple baseline |
+
 ## Project context
 
 ClimbReview is a course project in sports-behavior analytics. Its aim is an explainable pipeline: every suggestion traces back to a defined event and the measurements behind it. It has been tested on a small set of clips, and it has not yet been evaluated against human labels or rated by climbers.
